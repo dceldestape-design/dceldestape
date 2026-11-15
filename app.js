@@ -96,11 +96,25 @@ let state = {
 };
 
 // ==========================================================================
+// CRONÓMETRO DE INGRESO / CACHÉ DE SESIÓN (< 3 MINUTOS)
+// ==========================================================================
+const TIEMPO_CACHE_SESION_MS = 3 * 60 * 1000; // 3 minutos (180,000 ms)
+const STORAGE_KEY_ULTIMO_INGRESO = "inv_ultimo_ingreso_ts";
+const STORAGE_KEY_ULTIMO_VENDEDOR = "inv_ultimo_vendedor_login";
+
+function registrarActividadCronometro() {
+  localStorage.setItem(STORAGE_KEY_ULTIMO_INGRESO, Date.now().toString());
+  if (state.vendedorActual) {
+    localStorage.setItem(STORAGE_KEY_ULTIMO_VENDEDOR, state.vendedorActual);
+  }
+}
+
+// ==========================================================================
 // INICIALIZACIÓN
 // ==========================================================================
 document.addEventListener("DOMContentLoaded", () => {
   cargarEstadoLocal();
-  comprobarLoginVendedor();
+  const esReingresoRapido = comprobarLoginVendedor();
   aplicarConfiguracionUI();
   inicializarIconos();
   actualizarIndicadorOffline();
@@ -129,11 +143,30 @@ document.addEventListener("DOMContentLoaded", () => {
     mostrarToast("Modo Offline activo (sin internet). Todo se guarda en tu teléfono 💾", "info");
   });
 
-  // Procesar cola pendiente o sincronizar al abrir la app
+  // Detector de visibilidad: si vuelve a la app y pasaron más de 3 min, solicitar login y refrescar
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      const ahora = Date.now();
+      const ultimoIngreso = parseInt(localStorage.getItem(STORAGE_KEY_ULTIMO_INGRESO) || "0", 10);
+      const tiempoTranscurrido = ahora - ultimoIngreso;
+      if (ultimoIngreso > 0 && tiempoTranscurrido >= TIEMPO_CACHE_SESION_MS) {
+        abrirModalSeleccionVendedor(true);
+        if (state.config.sheetsUrl && navigator.onLine) {
+          sincronizarConSheets(false);
+        }
+      } else if (ultimoIngreso > 0) {
+        registrarActividadCronometro();
+      }
+    }
+  });
+
+  // Procesar cola pendiente o sincronizar al abrir la app:
+  // Si tenemos menos de 3 minutos de haber ingresado (esReingresoRapido === true), NO sincronizar con Sheets,
+  // manteniendo el caché de ingreso rápido directo. Si pasaron los 3 minutos, cargar desde Sheets.
   if (state.config.sheetsUrl && navigator.onLine) {
     if (state.colaSincronizacion && state.colaSincronizacion.length > 0) {
       procesarColaSincronizacion(false);
-    } else {
+    } else if (!esReingresoRapido) {
       sincronizarConSheets(false);
     }
   }
@@ -159,8 +192,30 @@ function inicializarIconos() {
 // GESTIÓN DE VENDEDORES (CARLOS Y DANIEL)
 // ==========================================================================
 function comprobarLoginVendedor() {
-  // Siempre solicitar selección obligatoria de vendedor al ingresar a la app
+  const ahora = Date.now();
+  const ultimoIngreso = parseInt(localStorage.getItem(STORAGE_KEY_ULTIMO_INGRESO) || "0", 10);
+  const ultimoVendedor = localStorage.getItem(STORAGE_KEY_ULTIMO_VENDEDOR) || localStorage.getItem("inv_vista_vendedor") || state.vendedorActual || "Carlos";
+  const tiempoTranscurrido = ahora - ultimoIngreso;
+
+  // Si tenemos MENOS de 3 minutos de haber ingresado la última vez:
+  // Acceso directo manteniendo caché, sin selector ni sincronización obligatoria
+  if (ultimoIngreso > 0 && tiempoTranscurrido < TIEMPO_CACHE_SESION_MS) {
+    if (ultimoVendedor === "Consolidado") {
+      state.vistaVendedor = "Consolidado";
+    } else {
+      state.vendedorActual = ultimoVendedor;
+      state.vistaVendedor = ultimoVendedor;
+    }
+    cerrarModalLoginVendedor();
+    actualizarUIVendedor();
+    registrarActividadCronometro();
+    mostrarToast(`⚡ Sesión activa como ${state.vendedorActual} (< 3 min)`, "info");
+    return true; // Acceso rápido en caché
+  }
+
+  // Si pasaron 3 minutos o es primera vez: solicitar selección de vendedor
   abrirModalSeleccionVendedor(true);
+  return false;
 }
 
 function abrirModalSeleccionVendedor(forzado = false) {
@@ -193,6 +248,7 @@ function seleccionarVendedorLogin(vendedor) {
     state.vistaVendedor = vendedor;
   }
   localStorage.setItem("inv_vista_vendedor", state.vistaVendedor);
+  registrarActividadCronometro();
 
   actualizarUIVendedor();
   cerrarModalLoginVendedor();
@@ -3628,6 +3684,36 @@ function calcularSubtotalItemCompra() {
   // Función auxiliar para reactividad
 }
 
+// --------------------------------------------------------------------------
+// CÁLCULO AUTOMÁTICO DE ENVÍO / TRANSPORTE EN COMPRAS ($2 USD POR BOTELLA)
+// --------------------------------------------------------------------------
+function actualizarEnvioAutomaticoCompra() {
+  const items = state.listaCompraActual || [];
+  const totalBotellas = items.reduce((acc, it) => acc + (Number(it.cantidad) || 0), 0);
+  const tc = Number(document.getElementById("compraTipoCambio")?.value) || Number(state.config.tipoCambio) || 500;
+  
+  // $2 USD de flete por cada botella
+  const envioUSD = totalBotellas * 2.0;
+  const envioCRC = Math.round(envioUSD * tc);
+
+  const inputEnvio = document.getElementById("compraEnvioCRC");
+  if (inputEnvio) {
+    inputEnvio.value = envioCRC;
+  }
+
+  const badgeEl = document.getElementById("compraEnvioAutoBadge");
+  if (badgeEl) {
+    badgeEl.textContent = totalBotellas > 0 ? `${totalBotellas} bot. × $2 = $${envioUSD.toFixed(2)}` : "$2/botella";
+  }
+
+  const detalleEl = document.getElementById("compraEnvioDetalleTxt");
+  if (detalleEl) {
+    detalleEl.textContent = totalBotellas > 0 
+      ? `🚚 Envío calculado: ${totalBotellas} botellas × $2.00 = $${envioUSD.toFixed(2)} USD (₡${envioCRC.toLocaleString()} CRC).`
+      : `🚚 Automático: $2.00 por botella añadida a la compra (editable si es necesario).`;
+  }
+}
+
 function agregarItemAListaCompra() {
   const codigo = document.getElementById("compraItemEditorCodigo")?.value;
   const cant = Number(document.getElementById("compraItemEditorCantidad")?.value) || 0;
@@ -3664,6 +3750,7 @@ function agregarItemAListaCompra() {
 
   document.getElementById("compraItemEditor")?.classList.add("hidden");
   document.getElementById("compraProductoBusqueda").value = "";
+  actualizarEnvioAutomaticoCompra();
   renderizarListaCompraActual();
   mostrarToast(`+${cant} ${prod.nombre} añadido a la compra`, "success");
 }
@@ -3678,16 +3765,19 @@ function modificarCantidadItemCompra(codigo, delta) {
     return;
   }
   item.cantidad = nuevo;
+  actualizarEnvioAutomaticoCompra();
   renderizarListaCompraActual();
 }
 
 function quitarItemDeListaCompra(codigo) {
   state.listaCompraActual = (state.listaCompraActual || []).filter(i => i.codigo !== codigo);
+  actualizarEnvioAutomaticoCompra();
   renderizarListaCompraActual();
 }
 
 function vaciarListaCompra() {
   state.listaCompraActual = [];
+  actualizarEnvioAutomaticoCompra();
   renderizarListaCompraActual();
 }
 
@@ -3876,11 +3966,13 @@ async function guardarCompra() {
   state.listaCompraActual = [];
   document.getElementById("compraProveedor").value = "";
   if (document.getElementById("compraEnvioCRC")) document.getElementById("compraEnvioCRC").value = 0;
+  actualizarEnvioAutomaticoCompra();
   document.getElementById("compraNotas").value = "";
   const chkCredito = document.getElementById("compraEsCredito");
   if (chkCredito) chkCredito.checked = false;
   limpiarSeleccionProductoCompra(false);
   renderizarListaCompraActual();
+  registrarActividadCronometro();
 
   // 4. Re-renderizar todo
   renderizarTodo();
@@ -4969,12 +5061,14 @@ async function completarVenta() {
       aptOrig.totalAbonadoUSD = parseNum(aptOrig.montoTotalUSD, 0);
       aptOrig.notas = `${aptOrig.notas ? aptOrig.notas + ' ' : ''}[Facturado: ${idVenta}]`;
       guardarApartadosLocal();
+  registrarActividadCronometro();
       encolarAccionSincronizacion("entregarApartado", { idApartado: idAptOrig, entregadoPor: vendedor, idFactura: idVenta });
     }
   }
 
   renderizarTodo();
   renderizarPanelCliente();
+  registrarActividadCronometro();
 
   abrirModalRecibo(ventaObj);
 
@@ -5156,6 +5250,7 @@ function guardarApartadoCliente() {
   if (!state.apartados) state.apartados = [];
   state.apartados.unshift(apartadoObj);
   guardarApartadosLocal();
+  registrarActividadCronometro();
 
   if (window.confetti) {
     window.confetti({ particleCount: 70, spread: 55, origin: { y: 0.8 } });
@@ -6912,11 +7007,13 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
         const apartadosSheets = Array.isArray(json.data.apartados) ? json.data.apartados : [];
         state.apartados = apartadosSheets;
         guardarApartadosLocal();
+  registrarActividadCronometro();
       }
       if (json.data.abonosApartados !== undefined) {
         const abonosSheets = Array.isArray(json.data.abonosApartados) ? json.data.abonosApartados : [];
         state.abonosApartados = abonosSheets;
         guardarApartadosLocal();
+  registrarActividadCronometro();
       }
 
       renderizarTodo();
@@ -9545,6 +9642,7 @@ function guardarNuevoAbonoApartado() {
   state.abonosApartados.unshift(abonoObj);
 
   guardarApartadosLocal();
+  registrarActividadCronometro();
 
   // Encolar acción para sincronizar con Google Sheets
   encolarAccionSincronizacion("abonarApartado", {
@@ -9694,6 +9792,7 @@ function entregarApartadoConfirmar(idApartado) {
   a.estado = "Entregado";
   a.fechaEntrega = new Date().toISOString();
   guardarApartadosLocal();
+  registrarActividadCronometro();
 
   encolarAccionSincronizacion("entregarApartado", {
     idApartado: a.id,
@@ -9714,6 +9813,7 @@ function cancelarApartadoConfirmar(idApartado) {
   a.estado = "Cancelado";
   a.notas = `${a.notas ? a.notas + ' ' : ''}[CANCELADO: ${motivo.trim() || 'Sin motivo especificado'}]`;
   guardarApartadosLocal();
+  registrarActividadCronometro();
 
   encolarAccionSincronizacion("cancelarApartado", {
     idApartado: a.id,

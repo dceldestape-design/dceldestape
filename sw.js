@@ -1,4 +1,4 @@
-const CACHE_NAME = 'inventory-sheets-v80';
+const CACHE_NAME = 'inventory-sheets-v81';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
