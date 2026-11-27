@@ -62,6 +62,8 @@ let state = {
   modoPOS: "venta", // "venta" | "pedido"
   config: {
     sheetsUrl: "",
+    catalogoSheetsUrl: "https://script.google.com/macros/s/AKfycbwGW3hTeY0Sc7xo_lO99x6C3XJX_doOD7m1-n375kFS6WTqj2I_SG9J6i-_4v0r9eZu/exec",
+    catalogoPublicUrl: "",
     tipoCambio: 500,
     nombreNegocio: "DC El Destape",
     telefonoNegocio: "+506 8992-7936",
@@ -300,8 +302,15 @@ function actualizarUIVendedor() {
 // PERSISTENCIA LOCAL Y COSTOS DERIVADOS
 // ==========================================================================
 function cargarEstadoLocal() {
+  const defaultCatalogoUrl = state.config.catalogoSheetsUrl;
   const cfg = localStorage.getItem("inv_config_v2");
-  if (cfg) state.config = { ...state.config, ...JSON.parse(cfg) };
+  if (cfg) {
+    const parsedCfg = JSON.parse(cfg);
+    state.config = { ...state.config, ...parsedCfg };
+    if (!state.config.catalogoSheetsUrl && defaultCatalogoUrl) {
+      state.config.catalogoSheetsUrl = defaultCatalogoUrl;
+    }
+  }
 
   const prods = localStorage.getItem("inv_productos_v2");
   if (prods) {
@@ -746,6 +755,12 @@ function aplicarConfiguracionUI() {
 
   const inputUrl = document.getElementById("sheetsApiUrl");
   if (inputUrl) inputUrl.value = state.config.sheetsUrl || "";
+
+  const inputCatUrl = document.getElementById("catalogoSheetsApiUrl");
+  if (inputCatUrl) inputCatUrl.value = state.config.catalogoSheetsUrl || "";
+
+  const inputCatWeb = document.getElementById("catalogoPublicWebUrl");
+  if (inputCatWeb) inputCatWeb.value = state.config.catalogoPublicUrl || "";
 
   const inputName = document.getElementById("businessNameInput");
   if (inputName) inputName.value = state.config.nombreNegocio || "Libro de Inventario";
@@ -3544,6 +3559,15 @@ async function guardarProductoForm(e) {
 
   // Encolar y sincronizar
   encolarAccionSincronizacion(esEdicion ? "actualizarProducto" : "crearProducto", { producto: prodObj });
+
+  // Replicar automáticamente solo datos públicos al Sheets independiente del catálogo
+  if (state.config.catalogoSheetsUrl && navigator.onLine) {
+    const stockMapCat = calcularStockPorCodigo("Consolidado");
+    enviarPeticionCatalogoSheets("upsertProducto", {
+      producto: construirItemCatalogoPublico(prodObj, stockMapCat),
+      config: obtenerConfigCatalogoPublico()
+    }).catch((err) => console.warn("[CATALOGO SYNC] Error al guardar producto:", err));
+  }
 }
 
 async function eliminarProductoActual() {
@@ -3562,6 +3586,13 @@ async function eliminarProductoActual() {
 
   // Encolar y sincronizar
   encolarAccionSincronizacion("eliminarProducto", { codigo });
+
+  if (state.config.catalogoSheetsUrl && navigator.onLine) {
+    enviarPeticionCatalogoSheets("deleteProducto", {
+      codigo,
+      config: obtenerConfigCatalogoPublico()
+    }).catch((err) => console.warn("[CATALOGO SYNC] Error al eliminar producto:", err));
+  }
 }
 
 // ==========================================================================
@@ -6551,6 +6582,11 @@ function encolarAccionSincronizacion(accion, datos) {
   if (navigator.onLine && state.config.sheetsUrl) {
     procesarColaSincronizacion(false);
   }
+
+  // Si la acción altera disponibilidad de inventario, actualizar estado Disponible/Bajo Pedido en catálogo
+  if (["registrarVenta", "registrarCompra", "eliminarCompra", "registrarApartado", "cancelarApartado", "registrarAjuste", "anularVenta"].includes(accion)) {
+    programarSyncCatalogoPublico();
+  }
 }
 
 async function procesarColaSincronizacion(mostrarFeedback = false) {
@@ -6694,6 +6730,19 @@ function actualizarBadgeConexion() {
   } else {
     badge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700 flex items-center gap-1";
     badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-slate-500"></span> Sin URL Sheets`;
+  }
+  const badgeCat = document.getElementById("catalogoConnectionBadge");
+  if (badgeCat) {
+    if (!isOnline) {
+      badgeCat.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-950 text-amber-400 border border-amber-500/40 flex items-center gap-1";
+      badgeCat.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span> Offline`;
+    } else if (state.config.catalogoSheetsUrl) {
+      badgeCat.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-950 text-emerald-400 border border-emerald-500/40 flex items-center gap-1";
+      badgeCat.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Catálogo Conectado`;
+    } else {
+      badgeCat.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700 flex items-center gap-1";
+      badgeCat.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-slate-500"></span> Sin URL`;
+    }
   }
 }
 
@@ -7018,6 +7067,12 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
 
       renderizarTodo();
       actualizarBadgeConexion();
+
+      // Sincronizar catálogo público con inventario actualizado (Disponible vs Bajo Pedido)
+      if (state.config.catalogoSheetsUrl && navigator.onLine) {
+        sincronizarCatalogoPublico(false);
+      }
+
       if (mostrarMensaje) {
         const nProd = Object.keys(state.productos || {}).length;
         const nFin = (state.movimientosDinero || []).length;
@@ -7126,6 +7181,175 @@ async function diagnosticarPedidos() {
   }
 }
 
+// ==========================================================================
+// SINCRONIZACIÓN CON CATÁLOGO PÚBLICO (GOOGLE SHEETS APARTE)
+// ==========================================================================
+const DEFAULT_CATALOGO_SHEETS_URL = "https://script.google.com/macros/s/AKfycbwGW3hTeY0Sc7xo_lO99x6C3XJX_doOD7m1-n375kFS6WTqj2I_SG9J6i-_4v0r9eZu/exec";
+
+function construirItemCatalogoPublico(prod, stockMap = null) {
+  const cod = String(prod.codigo || "").trim().toUpperCase();
+  const mapaStock = stockMap || calcularStockPorCodigo("Consolidado");
+  const stockTotal = Number(mapaStock[cod] || 0);
+  return {
+    codigo: cod,
+    nombre: String(prod.nombre || prod.codigo || "").trim(),
+    precioVentaCRC: Number(prod.precioVentaCRC) || 0,
+    precioVentaUSD: Number(prod.precioVentaUSD) || 0,
+    imagenUrl: String(prod.imagenUrl || prod.imagen || "").trim(),
+    disponible: stockTotal > 0
+  };
+}
+
+let _catalogoSyncDebounce = null;
+function programarSyncCatalogoPublico() {
+  if (!state.config.catalogoSheetsUrl || !navigator.onLine) return;
+  clearTimeout(_catalogoSyncDebounce);
+  _catalogoSyncDebounce = setTimeout(() => {
+    sincronizarCatalogoPublico(false);
+  }, 900);
+}
+
+function obtenerConfigCatalogoPublico() {
+  return {
+    nombreNegocio: (state.config && state.config.nombreNegocio) || "DC El Destape",
+    whatsappNegocio: (state.config && state.config.telefonoNegocio) || "+506 8992-7936"
+  };
+}
+
+async function enviarPeticionCatalogoSheets(accion, datos = {}) {
+  const url = (state.config && state.config.catalogoSheetsUrl || "").trim();
+  if (!url) return null;
+
+  const payload = { action: accion, token: PORTAL_TOKEN, ...datos };
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30000);
+
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) {}
+    if (json && json.success === false && json.error) {
+      throw new Error(json.error);
+    }
+    return json || { success: true };
+  } catch (err) {
+    clearTimeout(timeoutId);
+    throw err;
+  }
+}
+
+async function sincronizarCatalogoPublico(mostrarFeedback = true) {
+  const url = (state.config && state.config.catalogoSheetsUrl || "").trim();
+  if (!url) {
+    if (mostrarFeedback) mostrarToast("Configura primero la URL del Script del Catálogo en Ajustes.", "error");
+    return false;
+  }
+  if (!navigator.onLine) {
+    if (mostrarFeedback) mostrarToast("Sin conexión a internet para subir el catálogo.", "info");
+    return false;
+  }
+
+  const stockMap = calcularStockPorCodigo("Consolidado");
+  const productosPublicos = Object.values(state.productos || {})
+    .filter(p => p && (p.codigo || p.nombre))
+    .map(p => construirItemCatalogoPublico(p, stockMap));
+
+  try {
+    if (mostrarFeedback) mostrarToast("Subiendo productos al catálogo público...", "info");
+    await enviarPeticionCatalogoSheets("syncCatalogo", {
+      productos: productosPublicos,
+      config: obtenerConfigCatalogoPublico()
+    });
+    if (mostrarFeedback) {
+      mostrarToast(`📖 Catálogo sincronizado (${productosPublicos.length} productos) con WhatsApp ${obtenerConfigCatalogoPublico().whatsappNegocio}.`, "success");
+    }
+    return true;
+  } catch (err) {
+    console.warn("[CATALOGO SYNC] Error:", err);
+    if (mostrarFeedback) {
+      mostrarToast("No se pudo sincronizar el catálogo: " + err.message, "error");
+    }
+    return false;
+  }
+}
+
+function guardarConfiguracionCatalogo() {
+  const url = (document.getElementById("catalogoSheetsApiUrl")?.value || "").trim();
+  const webUrl = (document.getElementById("catalogoPublicWebUrl")?.value || "").trim();
+  state.config.catalogoSheetsUrl = url;
+  state.config.catalogoPublicUrl = webUrl;
+  guardarConfiguracionLocal();
+  actualizarBadgeConexion();
+  mostrarToast(url ? "URL del catálogo guardada." : "URL del catálogo limpiada.", "success");
+  if (url && navigator.onLine) {
+    sincronizarCatalogoPublico(true);
+  }
+}
+
+async function probarConexionCatalogo() {
+  const url = (document.getElementById("catalogoSheetsApiUrl")?.value || "").trim();
+  if (!url) {
+    mostrarToast("Ingresa primero la URL del Script del Catálogo.", "error");
+    return;
+  }
+  mostrarToast("Probando conexión con el catálogo...", "info");
+  try {
+    const sep = url.includes("?") ? "&" : "?";
+    const resp = await fetch(`${url}${sep}action=ping&t=${Date.now()}`, { cache: "no-store" });
+    const json = await resp.json();
+    if (json && json.success) {
+      mostrarToast("¡Conexión exitosa con el Sheets del Catálogo! 📖", "success");
+    } else {
+      mostrarToast("El script respondió pero devolvió un error.", "error");
+    }
+  } catch (e) {
+    mostrarToast("No se pudo conectar. Verifica que el script esté publicado como Web App pública.", "error");
+  }
+}
+
+function copiarEnlaceCatalogoPublico() {
+  const catApiUrl = (state.config.catalogoSheetsUrl || document.getElementById("catalogoSheetsApiUrl")?.value || "").trim();
+  if (!catApiUrl) {
+    mostrarToast("Guarda primero la URL del Script del Catálogo.", "error");
+    return;
+  }
+
+  let baseWeb = (state.config.catalogoPublicUrl || document.getElementById("catalogoPublicWebUrl")?.value || "").trim();
+  if (!baseWeb) {
+    const actual = window.location.href.split("?")[0];
+    if (actual.includes("inventory-sheets-app")) {
+      baseWeb = actual.replace(/inventory-sheets-app\/.*$/, "catalogo-app/");
+    } else {
+      baseWeb = actual.replace(/[^/]*$/, "") + "../catalogo-app/";
+    }
+  }
+
+  // Si usa la URL fija ya quemada en catalogo-app, copiar el enlace limpio sin ?api=
+  let linkCompleto = baseWeb;
+  if (catApiUrl !== DEFAULT_CATALOGO_SHEETS_URL) {
+    const sep = baseWeb.includes("?") ? "&" : "?";
+    linkCompleto = `${baseWeb}${sep}api=${encodeURIComponent(catApiUrl)}`;
+  }
+
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(linkCompleto).then(() => {
+      mostrarToast("¡Enlace limpio del catálogo copiado! Compártelo con tus clientes 📖", "success");
+    }).catch(() => {
+      prompt("Copia el enlace de tu catálogo público:", linkCompleto);
+    });
+  } else {
+    prompt("Copia el enlace de tu catálogo público:", linkCompleto);
+  }
+}
+
 function guardarPreferenciasNegocio() {
   state.config.nombreNegocio = document.getElementById("businessNameInput").value.trim() || "Libro de Inventario";
   state.config.tipoCambio = Number(document.getElementById("exchangeRateInput").value) || 500;
@@ -7133,6 +7357,12 @@ function guardarPreferenciasNegocio() {
   guardarConfiguracionLocal();
   renderizarTodo();
   mostrarToast("Ajustes actualizados.", "success");
+
+  if (state.config.catalogoSheetsUrl && navigator.onLine) {
+    enviarPeticionCatalogoSheets("syncConfig", {
+      config: obtenerConfigCatalogoPublico()
+    }).catch((err) => console.warn("[CATALOGO CONFIG SYNC]", err));
+  }
 }
 
 function guardarConfigPuntos() {

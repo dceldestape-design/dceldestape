@@ -1,0 +1,19 @@
+# Archivos del sistema operativo
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+# Archivos temporales y de empaquetado
+*.zip
+*.tar.gz
+*.rar
+*.log
+*.tmp
+*.bak
+
+# Entornos y dependencias
+node_modules/
+.vscode/
+.idea/
