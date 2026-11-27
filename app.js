@@ -170,7 +170,11 @@ document.addEventListener("DOMContentLoaded", () => {
       procesarColaSincronizacion(false);
     } else if (!esReingresoRapido) {
       sincronizarConSheets(false);
+    } else {
+      verificarSyncDiarioCatalogo7AM();
     }
+  } else {
+    verificarSyncDiarioCatalogo7AM();
   }
 });
 
@@ -7268,6 +7272,7 @@ async function sincronizarCatalogoPublico(mostrarFeedback = true) {
       productos: productosPublicos,
       config: obtenerConfigCatalogoPublico()
     });
+    try { localStorage.setItem("inv_ultima_sync_cat_7am", todayStr()); } catch (e) {}
     if (mostrarFeedback) {
       mostrarToast(`📖 Catálogo sincronizado (${productosPublicos.length} productos) con WhatsApp ${obtenerConfigCatalogoPublico().whatsappNegocio}.`, "success");
     }
@@ -7278,6 +7283,52 @@ async function sincronizarCatalogoPublico(mostrarFeedback = true) {
       mostrarToast("No se pudo sincronizar el catálogo: " + err.message, "error");
     }
     return false;
+  }
+}
+
+function verificarSyncDiarioCatalogo7AM() {
+  if (!state.config.catalogoSheetsUrl || !navigator.onLine) return;
+  const ahora = new Date();
+  if (ahora.getHours() < 7) return;
+  const ultima = localStorage.getItem("inv_ultima_sync_cat_7am") || "";
+  if (ultima !== todayStr()) {
+    sincronizarCatalogoPublico(false);
+  }
+}
+
+async function activarTriggerDiarioCatalogo7AM() {
+  const statusEl = document.getElementById("catalogoTrigger7AMStatus");
+  if (!state.config.sheetsUrl) {
+    mostrarToast("Configura primero la URL principal de Google Sheets en Ajustes.", "error");
+    return;
+  }
+  if (!navigator.onLine) {
+    mostrarToast("Necesitas conexión a internet para activar el trigger en la nube.", "error");
+    return;
+  }
+
+  mostrarToast("Activando sincronización automática de las 7:00 AM...", "info");
+  if (statusEl) statusEl.textContent = "Configurando trigger diario en Google Cloud...";
+
+  try {
+    const resp = await enviarPeticionSheets("activarTriggerCatalogo7AM", {
+      catalogoUrl: state.config.catalogoSheetsUrl || DEFAULT_CATALOGO_SHEETS_URL,
+      config: obtenerConfigCatalogoPublico()
+    });
+    const text = await resp.text().catch(() => "");
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) {}
+    const info = json && json.resultado ? json.resultado : null;
+    try { localStorage.setItem("inv_ultima_sync_cat_7am", todayStr()); } catch (e) {}
+
+    const msgRes = info && info.ultimaSync
+      ? `✅ Activo diario 7:00 AM • Última sync: ${info.ultimaSync.totalProductos} prod. (${info.ultimaSync.disponibles} con stock, ${info.ultimaSync.bajoPedido} bajo pedido)`
+      : "✅ Trigger diario de las 7:00 AM activo en Google Cloud.";
+    if (statusEl) statusEl.textContent = msgRes;
+    mostrarToast("⏰ Sincronización diaria de las 7:00 AM activada en Google Cloud.", "success");
+  } catch (err) {
+    if (statusEl) statusEl.textContent = "⚠️ Verifica que hayas actualizado google_apps_script.gs en tu Sheets principal.";
+    mostrarToast("Error activando trigger: " + err.message, "error");
   }
 }
 
