@@ -7098,7 +7098,10 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
       }
 
       // 13. Visitas y consultas del catálogo público
-      if (json.data.visitasCatalogo && !json.data.visitasCatalogo.pendiente) {
+      const tieneVisitasValidas = json.data.visitasCatalogo
+        && !json.data.visitasCatalogo.pendiente
+        && typeof json.data.visitasCatalogo.visitasTotales === "number";
+      if (tieneVisitasValidas) {
         state.visitasCatalogo = { ...state.visitasCatalogo, ...json.data.visitasCatalogo };
         guardarVisitasCatalogoLocal();
       }
@@ -7109,7 +7112,7 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
       // Sincronizar catálogo público con inventario actualizado (Disponible vs Bajo Pedido)
       if (state.config.catalogoSheetsUrl && navigator.onLine) {
         sincronizarCatalogoPublico(false);
-        if (!json.data.visitasCatalogo || json.data.visitasCatalogo.pendiente) {
+        if (!tieneVisitasValidas || parseNum(json.data.visitasCatalogo.visitasTotales, 0) === 0) {
           actualizarVisitasCatalogo(false);
         }
       }
@@ -7508,7 +7511,13 @@ async function actualizarVisitasCatalogo(mostrarFeedback = false) {
     const resp = await fetch(`${baseUrl}${sep}action=${actionName}&token=${encodeURIComponent(PORTAL_TOKEN)}&t=${Date.now()}`, { cache: "no-store" });
     if (!resp.ok) return null;
     const json = await resp.json().catch(() => null);
-    if (json && json.success && json.data && !json.data.pendiente) {
+    if (
+      json &&
+      json.success &&
+      json.data &&
+      !json.data.pendiente &&
+      typeof json.data.visitasTotales === "number"
+    ) {
       return json.data;
     }
     return null;
@@ -7519,9 +7528,12 @@ async function actualizarVisitasCatalogo(mostrarFeedback = false) {
     if (state.config && state.config.sheetsUrl) {
       datos = await intentarFetchVisitas(state.config.sheetsUrl.trim(), "getVisitasCatalogo").catch(() => null);
     }
-    // 2. Respaldo directo al Script del Catálogo si el script principal aún no se ha reimplementado
-    if (!datos && state.config && state.config.catalogoSheetsUrl) {
-      datos = await intentarFetchVisitas(state.config.catalogoSheetsUrl.trim(), "getVisitas").catch(() => null);
+    // 2. Respaldo directo al Script del Catálogo si el script principal aún no se ha reimplementado o devolvió 0
+    if ((!datos || parseNum(datos.visitasTotales, 0) === 0) && state.config && state.config.catalogoSheetsUrl) {
+      const datosDirectos = await intentarFetchVisitas(state.config.catalogoSheetsUrl.trim(), "getVisitas").catch(() => null);
+      if (datosDirectos && (!datos || parseNum(datosDirectos.visitasTotales, 0) >= parseNum(datos.visitasTotales, 0))) {
+        datos = datosDirectos;
+      }
     }
 
     if (datos) {
