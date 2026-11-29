@@ -7587,6 +7587,63 @@ async function actualizarVisitasCatalogo(mostrarFeedback = false) {
   return null;
 }
 
+async function reiniciarVisitasCatalogoUI() {
+  if (!confirm("¿Reiniciar a 0 todas las visitas y productos consultados del catálogo?")) return;
+  if (!navigator.onLine) {
+    mostrarToast("Necesitas internet para reiniciar los contadores en Google Sheets.", "error");
+    return;
+  }
+
+  const icon = document.getElementById("dashVisitasRefreshIcon");
+  if (icon) icon.classList.add("animate-spin");
+
+  let resetOk = false;
+  try {
+    const tareas = [];
+    if (state.config && state.config.catalogoSheetsUrl) {
+      tareas.push(
+        enviarPeticionCatalogoSheets("resetVisitas", {})
+          .then(() => { resetOk = true; })
+          .catch(() => {})
+      );
+    }
+    if (state.config && state.config.sheetsUrl) {
+      tareas.push(
+        enviarPeticionSheets("resetVisitasCatalogo", {})
+          .then(() => { resetOk = true; })
+          .catch(() => {})
+      );
+    }
+    await Promise.all(tareas);
+
+    state.visitasCatalogo = {
+      visitasTotales: 0,
+      visitasHoy: 0,
+      personasUnicas: 0,
+      personasHoy: 0,
+      totalConsultas: 0,
+      ultimaVisita: "",
+      productosConsultados: [],
+      busquedasRecientes: [],
+      actualizadoEn: new Date().toLocaleString("es-CR")
+    };
+    guardarVisitasCatalogoLocal();
+    try {
+      localStorage.removeItem("dc_cat_ultima_visita_ts");
+      localStorage.removeItem("dc_cat_consultas_5m_v1");
+    } catch (e) {}
+    renderizarVisitasCatalogoDashboard();
+
+    if (resetOk) {
+      mostrarToast("🔄 Contadores de visitas y consultas reiniciados a 0.", "success");
+    } else {
+      mostrarToast("Contadores locales limpiados. Actualiza ambos Apps Scripts a Nueva versión.", "info");
+    }
+  } finally {
+    if (icon) icon.classList.remove("animate-spin");
+  }
+}
+
 async function activarTriggerDiarioCatalogo7AM() {
   const statusEl = document.getElementById("catalogoTrigger7AMStatus");
   if (!state.config.sheetsUrl) {
