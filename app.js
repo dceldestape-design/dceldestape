@@ -94,7 +94,18 @@ let state = {
   busquedaApartados: "",
   filtroEstadoApartados: "activos", // "activos" | "liquidados" | "entregados" | "todos"
   apartadoEnFacturacion: null,
-  apartadoOrigenVendedor: null
+  apartadoOrigenVendedor: null,
+  visitasCatalogo: {
+    visitasTotales: 0,
+    visitasHoy: 0,
+    personasUnicas: 0,
+    personasHoy: 0,
+    totalConsultas: 0,
+    ultimaVisita: "",
+    productosConsultados: [],
+    busquedasRecientes: [],
+    actualizadoEn: ""
+  }
 };
 
 // ==========================================================================
@@ -172,7 +183,10 @@ document.addEventListener("DOMContentLoaded", () => {
       sincronizarConSheets(false);
     } else {
       verificarSyncDiarioCatalogo7AM();
+      actualizarVisitasCatalogo(false);
     }
+  } else if (state.config.catalogoSheetsUrl && navigator.onLine) {
+    actualizarVisitasCatalogo(false);
   } else {
     verificarSyncDiarioCatalogo7AM();
   }
@@ -340,6 +354,16 @@ function cargarEstadoLocal() {
 
   const fin = localStorage.getItem("inv_finanzas_v2");
   if (fin) state.movimientosDinero = JSON.parse(fin);
+
+  const visCat = localStorage.getItem("inv_visitas_catalogo_v1");
+  if (visCat) {
+    try {
+      const parsedVis = JSON.parse(visCat);
+      if (parsedVis && typeof parsedVis === "object") {
+        state.visitasCatalogo = { ...state.visitasCatalogo, ...parsedVis };
+      }
+    } catch (e) {}
+  }
 
   const cola = localStorage.getItem("inv_sync_queue_v2");
   if (cola) {
@@ -900,6 +924,7 @@ function renderizarDashboard() {
 
   // --- Pedidos Pendientes de Clientes (filtrados por vista) ---
   renderizarConsolidadoPedidosDashboard();
+  renderizarVisitasCatalogoDashboard();
 
   // Sub-pestañas y filtrado de Últimos Movimientos en Dashboard
   const recentCont = document.getElementById("dashRecentSales");
@@ -3545,6 +3570,9 @@ async function guardarProductoForm(e) {
   };
 
   const esEdicion = !!state.productos[codigo];
+  if (!esEdicion) {
+    try { localStorage.setItem("inv_ultimo_producto_creado", codigo); } catch (e) {}
+  }
   state.productos[codigo] = prodObj;
   guardarProductosLocal();
   
@@ -7069,12 +7097,21 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
   registrarActividadCronometro();
       }
 
+      // 13. Visitas y consultas del catálogo público
+      if (json.data.visitasCatalogo && !json.data.visitasCatalogo.pendiente) {
+        state.visitasCatalogo = { ...state.visitasCatalogo, ...json.data.visitasCatalogo };
+        guardarVisitasCatalogoLocal();
+      }
+
       renderizarTodo();
       actualizarBadgeConexion();
 
       // Sincronizar catálogo público con inventario actualizado (Disponible vs Bajo Pedido)
       if (state.config.catalogoSheetsUrl && navigator.onLine) {
         sincronizarCatalogoPublico(false);
+        if (!json.data.visitasCatalogo || json.data.visitasCatalogo.pendiente) {
+          actualizarVisitasCatalogo(false);
+        }
       }
 
       if (mostrarMensaje) {
@@ -7213,10 +7250,92 @@ function programarSyncCatalogoPublico() {
   }, 900);
 }
 
-function obtenerConfigCatalogoPublico() {
+function obtenerConfigCatalogoPublico(stockMap = null) {
+  const mapaStock = stockMap || calcularStockPorCodigo("Consolidado");
+  const todosProductos = Object.values(state.productos || {}).filter(p => p && (p.codigo || p.nombre));
+
+  // 1. Producto con mayor inventario (priorizando con foto)
+  let codigoMayorStock = "";
+  let maxStockConFoto = -1;
+  let codigoMayorAny = "";
+  let maxStockAny = -1;
+
+  todosProductos.forEach(p => {
+    const cod = String(p.codigo || "").trim().toUpperCase();
+    const stk = Number(mapaStock[cod] || 0);
+    const tieneFoto = !!String(p.imagenUrl || p.imagen || "").trim();
+    if (stk > maxStockAny) {
+      maxStockAny = stk;
+      codigoMayorAny = cod;
+    }
+    if (tieneFoto && stk > maxStockConFoto) {
+      maxStockConFoto = stk;
+      codigoMayorStock = cod;
+    }
+  });
+  if (!codigoMayorStock) codigoMayorStock = codigoMayorAny;
+
+  // 2. Producto recién creado/agregado al catálogo (NO compras)
+  let codigoReciente = "";
+  try {
+    const ultimoCreado = String(localStorage.getItem("inv_ultimo_producto_creado") || "").trim().toUpperCase();
+    if (ultimoCreado && state.productos[ultimoCreado] && String(state.productos[ultimoCreado].imagenUrl || "").trim()) {
+      codigoReciente = ultimoCreado;
+    }
+  } catch (e) {}
+
+  if (!codigoReciente && todosProductos.length > 0) {
+    const conFoto = todosProductos.filter(p => String(p.imagenUrl || p.imagen || "").trim());
+    const pool = conFoto.length > 0 ? conFoto : todosProductos;
+    codigoReciente = String(pool[pool.length - 1].codigo || "").trim().toUpperCase();
+  }
+
+  // 3. Producto más vendido (revisando todo el historial de ventas)
+  const conteoVentas = {};
+  (state.ventas || []).forEach(v => {
+    let itemsV = [];
+    if (v.items && Array.isArray(v.items)) {
+      itemsV = v.items;
+    } else if (typeof v.items === "string") {
+      try { itemsV = JSON.parse(v.items); } catch (e) { itemsV = []; }
+    } else if (v.codigo) {
+      itemsV = [{ codigo: v.codigo, cantidad: v.cantidad }];
+    }
+    itemsV.forEach(it => {
+      const codV = String(it.codigo || "").trim().toUpperCase();
+      const cantV = parseNum(it.cantidad, 0);
+      if (codV && cantV > 0) {
+        conteoVentas[codV] = (conteoVentas[codV] || 0) + cantV;
+      }
+    });
+  });
+
+  let codigoMasVendido = "";
+  let maxVendidoConFoto = -1;
+  let codigoMasVendidoAny = "";
+  let maxVendidoAny = -1;
+
+  todosProductos.forEach(p => {
+    const cod = String(p.codigo || "").trim().toUpperCase();
+    const vendidas = conteoVentas[cod] || 0;
+    const tieneFoto = !!String(p.imagenUrl || p.imagen || "").trim();
+    if (vendidas > maxVendidoAny) {
+      maxVendidoAny = vendidas;
+      codigoMasVendidoAny = cod;
+    }
+    if (tieneFoto && vendidas > maxVendidoConFoto) {
+      maxVendidoConFoto = vendidas;
+      codigoMasVendido = cod;
+    }
+  });
+  if (!codigoMasVendido) codigoMasVendido = codigoMasVendidoAny;
+
   return {
     nombreNegocio: (state.config && state.config.nombreNegocio) || "DC El Destape",
-    whatsappNegocio: (state.config && state.config.telefonoNegocio) || "+506 8992-7936"
+    whatsappNegocio: (state.config && state.config.telefonoNegocio) || "+506 8992-7936",
+    codigoReciente,
+    codigoMasVendido,
+    codigoMayorStock
   };
 }
 
@@ -7270,7 +7389,7 @@ async function sincronizarCatalogoPublico(mostrarFeedback = true) {
     if (mostrarFeedback) mostrarToast("Subiendo productos al catálogo público...", "info");
     await enviarPeticionCatalogoSheets("syncCatalogo", {
       productos: productosPublicos,
-      config: obtenerConfigCatalogoPublico()
+      config: obtenerConfigCatalogoPublico(stockMap)
     });
     try { localStorage.setItem("inv_ultima_sync_cat_7am", todayStr()); } catch (e) {}
     if (mostrarFeedback) {
@@ -7294,6 +7413,134 @@ function verificarSyncDiarioCatalogo7AM() {
   if (ultima !== todayStr()) {
     sincronizarCatalogoPublico(false);
   }
+}
+
+function escHtmlVisitas_(str = "") {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function guardarVisitasCatalogoLocal() {
+  try {
+    localStorage.setItem("inv_visitas_catalogo_v1", JSON.stringify(state.visitasCatalogo || {}));
+  } catch (e) {}
+}
+
+function renderizarVisitasCatalogoDashboard() {
+  const vc = state.visitasCatalogo || {};
+  const totEl = document.getElementById("dashVisitasTotal");
+  const persEl = document.getElementById("dashVisitasPersonas");
+  const hoyEl = document.getElementById("dashVisitasHoy");
+  const subEl = document.getElementById("dashVisitasCatalogoSub");
+  const badgeEl = document.getElementById("dashConsultasTotalBadge");
+  const listaEl = document.getElementById("dashConsultasLista");
+
+  if (totEl) totEl.textContent = fmtNum(parseNum(vc.visitasTotales, 0));
+  if (persEl) persEl.textContent = fmtNum(parseNum(vc.personasUnicas, 0));
+  if (hoyEl) hoyEl.textContent = fmtNum(parseNum(vc.visitasHoy, 0));
+
+  if (subEl) {
+    if (vc.ultimaVisita) {
+      subEl.textContent = `Última visita: ${vc.ultimaVisita}`;
+    } else if (vc.actualizadoEn) {
+      subEl.textContent = `Actualizado: ${vc.actualizadoEn}`;
+    } else {
+      subEl.textContent = "Sincronizado con Google Sheets";
+    }
+  }
+
+  const prods = Array.isArray(vc.productosConsultados) ? vc.productosConsultados : [];
+  const busqs = Array.isArray(vc.busquedasRecientes) ? vc.busquedasRecientes : [];
+  const totalCon = parseNum(vc.totalConsultas, prods.reduce((acc, p) => acc + (parseNum(p.consultas, 0)), 0));
+
+  if (badgeEl) {
+    badgeEl.textContent = `${fmtNum(totalCon)} consulta${totalCon === 1 ? "" : "s"}`;
+  }
+
+  if (listaEl) {
+    if (prods.length === 0 && busqs.length === 0) {
+      listaEl.innerHTML = `<span class="text-slate-500">Sin consultas registradas aún.</span>`;
+    } else {
+      const topProdsHtml = prods.slice(0, 4).map(p => {
+        const nom = escHtmlVisitas_(p.nombre || p.codigo || "Producto");
+        const cnt = parseNum(p.consultas, 0);
+        const hoyP = parseNum(p.consultasHoy, 0);
+        const hoyTag = hoyP > 0 ? `<span class="text-[9px] text-emerald-400 font-mono">(${hoyP} hoy)</span>` : "";
+        return `
+          <div class="flex items-center justify-between gap-2 py-1 border-b border-slate-800/70 last:border-b-0">
+            <span class="truncate text-slate-200 font-medium">${nom}</span>
+            <span class="shrink-0 flex items-center gap-1">
+              ${hoyTag}
+              <span class="px-1.5 py-0.5 rounded-md bg-sky-500/20 border border-sky-500/30 text-sky-300 font-mono font-bold text-[10px]">${cnt}</span>
+            </span>
+          </div>`;
+      }).join("");
+
+      const topBusqHtml = busqs.length > 0
+        ? `<div class="pt-1.5 mt-1 border-t border-slate-800/70 flex flex-wrap items-center gap-1">
+             <span class="text-[9px] text-slate-400 uppercase font-bold mr-1">Búsquedas:</span>
+             ${busqs.slice(0, 4).map(b => `<span class="px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-medium">${escHtmlVisitas_(b.termino || "")} (${parseNum(b.consultas, 0)})</span>`).join("")}
+           </div>`
+        : "";
+
+      listaEl.innerHTML = `${topProdsHtml || ""}${topBusqHtml}`;
+    }
+  }
+}
+
+async function actualizarVisitasCatalogo(mostrarFeedback = false) {
+  if (!navigator.onLine) {
+    if (mostrarFeedback) mostrarToast("Sin conexión a internet para consultar visitas.", "info");
+    return null;
+  }
+
+  const icon = document.getElementById("dashVisitasRefreshIcon");
+  if (icon) icon.classList.add("animate-spin");
+
+  let datos = null;
+  const intentarFetchVisitas = async (baseUrl, actionName) => {
+    if (!baseUrl) return null;
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    const resp = await fetch(`${baseUrl}${sep}action=${actionName}&token=${encodeURIComponent(PORTAL_TOKEN)}&t=${Date.now()}`, { cache: "no-store" });
+    if (!resp.ok) return null;
+    const json = await resp.json().catch(() => null);
+    if (json && json.success && json.data && !json.data.pendiente) {
+      return json.data;
+    }
+    return null;
+  };
+
+  try {
+    // 1. Coordinar a través del Script Principal (que también guarda/actualiza el resumen en su Sheet)
+    if (state.config && state.config.sheetsUrl) {
+      datos = await intentarFetchVisitas(state.config.sheetsUrl.trim(), "getVisitasCatalogo").catch(() => null);
+    }
+    // 2. Respaldo directo al Script del Catálogo si el script principal aún no se ha reimplementado
+    if (!datos && state.config && state.config.catalogoSheetsUrl) {
+      datos = await intentarFetchVisitas(state.config.catalogoSheetsUrl.trim(), "getVisitas").catch(() => null);
+    }
+
+    if (datos) {
+      state.visitasCatalogo = { ...state.visitasCatalogo, ...datos };
+      guardarVisitasCatalogoLocal();
+      renderizarVisitasCatalogoDashboard();
+      if (mostrarFeedback) {
+        mostrarToast(`👁️ Visitas al catálogo actualizadas (${fmtNum(datos.visitasTotales || 0)} vistas)`, "success");
+      }
+      return datos;
+    } else if (mostrarFeedback) {
+      mostrarToast("Actualiza e implementa ambos Apps Scripts para sincronizar las visitas.", "info");
+    }
+  } catch (err) {
+    if (mostrarFeedback) mostrarToast("No se pudieron cargar las visitas: " + err.message, "error");
+  } finally {
+    if (icon) icon.classList.remove("animate-spin");
+  }
+  return null;
 }
 
 async function activarTriggerDiarioCatalogo7AM() {
@@ -7366,39 +7613,48 @@ async function probarConexionCatalogo() {
   }
 }
 
+function obtenerEnlaceCatalogoPublico() {
+  return (
+    (state.config && state.config.catalogoPublicUrl) ||
+    document.getElementById("catalogoPublicWebUrl")?.value ||
+    ""
+  ).trim();
+}
+
 function copiarEnlaceCatalogoPublico() {
-  const catApiUrl = (state.config.catalogoSheetsUrl || document.getElementById("catalogoSheetsApiUrl")?.value || "").trim();
-  if (!catApiUrl) {
-    mostrarToast("Guarda primero la URL del Script del Catálogo.", "error");
+  const linkCompleto = obtenerEnlaceCatalogoPublico();
+  if (!linkCompleto) {
+    mostrarToast("No hay ningún link configurado para el catálogo para compartir", "error");
     return;
-  }
-
-  let baseWeb = (state.config.catalogoPublicUrl || document.getElementById("catalogoPublicWebUrl")?.value || "").trim();
-  if (!baseWeb) {
-    const actual = window.location.href.split("?")[0];
-    if (actual.includes("inventory-sheets-app")) {
-      baseWeb = actual.replace(/inventory-sheets-app\/.*$/, "catalogo-app/");
-    } else {
-      baseWeb = actual.replace(/[^/]*$/, "") + "../catalogo-app/";
-    }
-  }
-
-  // Si usa la URL fija ya quemada en catalogo-app, copiar el enlace limpio sin ?api=
-  let linkCompleto = baseWeb;
-  if (catApiUrl !== DEFAULT_CATALOGO_SHEETS_URL) {
-    const sep = baseWeb.includes("?") ? "&" : "?";
-    linkCompleto = `${baseWeb}${sep}api=${encodeURIComponent(catApiUrl)}`;
   }
 
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(linkCompleto).then(() => {
-      mostrarToast("¡Enlace limpio del catálogo copiado! Compártelo con tus clientes 📖", "success");
+      mostrarToast("¡Enlace del catálogo copiado! Compártelo con tus clientes", "success");
     }).catch(() => {
       prompt("Copia el enlace de tu catálogo público:", linkCompleto);
     });
   } else {
     prompt("Copia el enlace de tu catálogo público:", linkCompleto);
   }
+}
+
+function compartirCatalogoPublicoPorWhatsApp() {
+  const linkCatalogo = obtenerEnlaceCatalogoPublico();
+  if (!linkCatalogo) {
+    mostrarToast("No hay ningún link configurado para el catálogo para compartir", "error");
+    return;
+  }
+
+  const negocio = state.config.nombreNegocio || "DC El Destape";
+  const texto = `*${negocio.toUpperCase()} - CATÁLOGO EN LÍNEA*\n\n¡Hola! Te compartimos nuestro catálogo digital actualizado para que veas nuestros productos, precios y hagas tu pedido directo:\n\n${linkCatalogo}`;
+  const waUrl = `https://wa.me/?text=${encodeURIComponent(texto)}`;
+
+  const win = window.open(waUrl, "_blank");
+  if (!win) {
+    window.location.href = waUrl;
+  }
+  mostrarToast("Abriendo WhatsApp para compartir el catálogo", "success");
 }
 
 function guardarPreferenciasNegocio() {
