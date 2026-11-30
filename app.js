@@ -105,6 +105,11 @@ let state = {
     productosConsultados: [],
     busquedasRecientes: [],
     actualizadoEn: ""
+  },
+  triggerCatalogo7AM: {
+    activo: false,
+    hora: "07:00 AM (America/Costa_Rica)",
+    ultimaSync: ""
   }
 };
 
@@ -361,6 +366,16 @@ function cargarEstadoLocal() {
       const parsedVis = JSON.parse(visCat);
       if (parsedVis && typeof parsedVis === "object") {
         state.visitasCatalogo = { ...state.visitasCatalogo, ...parsedVis };
+      }
+    } catch (e) {}
+  }
+
+  const trig7 = localStorage.getItem("inv_trigger_7am_v1");
+  if (trig7) {
+    try {
+      const parsedTrig = JSON.parse(trig7);
+      if (parsedTrig && typeof parsedTrig === "object") {
+        state.triggerCatalogo7AM = { ...state.triggerCatalogo7AM, ...parsedTrig };
       }
     } catch (e) {}
   }
@@ -713,6 +728,10 @@ function cambiarVista(vista) {
   if (vista === "ajustes") renderizarModuloAjustes();
   if (vista === "vendedores") renderizarModuloVendedores();
   if (vista === "facturas") renderizarModuloFacturas();
+  if (vista === "configuracion") {
+    renderizarEstadoTriggerCatalogo7AM();
+    consultarEstadoTriggerCatalogo7AM();
+  }
   if (vista === "apartados") renderizarModuloApartados();
   if (vista === "configuracion") {
     cargarConfigPuntosUI();
@@ -806,6 +825,7 @@ function aplicarConfiguracionUI() {
   if (inputCompraFecha && !inputCompraFecha.value) inputCompraFecha.value = todayStr();
 
   actualizarBadgeConexion();
+  renderizarEstadoTriggerCatalogo7AM();
 }
 
 // ==========================================================================
@@ -6817,6 +6837,8 @@ async function enviarPeticionSheets(accion, datos = {}) {
       throw new Error("GAS Error: " + json.error);
     }
 
+    res.rawText = text;
+    res.parsedJson = json;
     return res;
   } catch (err) {
     clearTimeout(timeoutId);
@@ -7116,6 +7138,12 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
       if (tieneVisitasValidas) {
         state.visitasCatalogo = { ...state.visitasCatalogo, ...json.data.visitasCatalogo };
         guardarVisitasCatalogoLocal();
+      }
+
+      // 14. Estado global del trigger automático de las 7:00 AM en Google Cloud
+      if (json.data.triggerCatalogo7AM && typeof json.data.triggerCatalogo7AM.activo === "boolean") {
+        state.triggerCatalogo7AM = { ...state.triggerCatalogo7AM, ...json.data.triggerCatalogo7AM };
+        guardarEstadoTrigger7AMLocal();
       }
 
       renderizarTodo();
@@ -7644,14 +7672,102 @@ async function reiniciarVisitasCatalogoUI() {
   }
 }
 
-async function activarTriggerDiarioCatalogo7AM() {
+function guardarEstadoTrigger7AMLocal() {
+  try {
+    localStorage.setItem("inv_trigger_7am_v1", JSON.stringify(state.triggerCatalogo7AM || {}));
+  } catch (e) {}
+}
+
+function renderizarEstadoTriggerCatalogo7AM() {
+  const btn = document.getElementById("btnToggleTriggerCatalogo7AM");
+  const label = document.getElementById("catalogoTrigger7AMLabel");
+  const statusEl = document.getElementById("catalogoTrigger7AMStatus");
+  const icon = document.getElementById("catalogoTrigger7AMIcon");
+  const t = state.triggerCatalogo7AM || { activo: false, ultimaSync: "" };
+  const activo = !!t.activo;
+
+  if (btn) {
+    btn.className = activo
+      ? "w-full py-2 px-3 bg-emerald-950/80 hover:bg-rose-950/60 border border-emerald-500/50 hover:border-rose-500/40 text-emerald-300 hover:text-rose-200 text-xs font-bold rounded-xl active:scale-95 transition-all flex items-center justify-center gap-2"
+      : "w-full py-2 px-3 bg-slate-900/90 hover:bg-slate-900 border border-amber-500/30 text-amber-300 text-xs font-bold rounded-xl active:scale-95 transition-all flex items-center justify-center gap-2";
+  }
+  if (icon) {
+    icon.setAttribute("data-lucide", activo ? "check-circle-2" : "clock");
+  }
+  if (label) {
+    label.textContent = activo
+      ? "Sync Automático 7:00 AM Activado (Tocar para desactivar)"
+      : "Activar Sync Automático 7:00 AM";
+  }
+  if (statusEl) {
+    if (activo) {
+      statusEl.textContent = t.ultimaSync
+        ? `🟢 Activo en Google Cloud (7:00 AM CR) • Última sync: ${t.ultimaSync}`
+        : "🟢 Activo en Google Cloud todos los días a las 7:00 AM (Costa Rica).";
+      statusEl.className = "text-[10px] text-emerald-300 text-center font-mono";
+    } else {
+      statusEl.textContent = t.ultimaSync
+        ? `⚪ Inactivo • Última sync previa: ${t.ultimaSync}`
+        : "Programa actualización automática diaria a las 7:00 AM en Google Cloud.";
+      statusEl.className = "text-[10px] text-slate-400 text-center font-mono";
+    }
+  }
+  inicializarIconos();
+}
+
+async function consultarEstadoTriggerCatalogo7AM() {
+  if (!state.config || !state.config.sheetsUrl || !navigator.onLine) return null;
+  try {
+    const sep = state.config.sheetsUrl.includes("?") ? "&" : "?";
+    const url = `${state.config.sheetsUrl.trim()}${sep}action=estadoTriggerCatalogo7AM&token=${encodeURIComponent(PORTAL_TOKEN)}&t=${Date.now()}`;
+    const resp = await fetch(url, { cache: "no-store" });
+    if (!resp.ok) return null;
+    const json = await resp.json().catch(() => null);
+    if (json && json.success && json.data && typeof json.data.activo === "boolean") {
+      state.triggerCatalogo7AM = { ...state.triggerCatalogo7AM, ...json.data };
+      guardarEstadoTrigger7AMLocal();
+      renderizarEstadoTriggerCatalogo7AM();
+      return state.triggerCatalogo7AM;
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function alternarTriggerDiarioCatalogo7AM() {
   const statusEl = document.getElementById("catalogoTrigger7AMStatus");
   if (!state.config.sheetsUrl) {
     mostrarToast("Configura primero la URL principal de Google Sheets en Ajustes.", "error");
     return;
   }
   if (!navigator.onLine) {
-    mostrarToast("Necesitas conexión a internet para activar el trigger en la nube.", "error");
+    mostrarToast("Necesitas conexión a internet para cambiar el trigger en la nube.", "error");
+    return;
+  }
+
+  const estaActivo = !!(state.triggerCatalogo7AM && state.triggerCatalogo7AM.activo);
+
+  if (estaActivo) {
+    if (!confirm("La sincronización automática de las 7:00 AM está ACTIVA. ¿Deseas desactivarla en Google Cloud?")) {
+      return;
+    }
+    mostrarToast("Desactivando sincronización automática de las 7:00 AM...", "info");
+    if (statusEl) statusEl.textContent = "Desactivando trigger diario en Google Cloud...";
+
+    try {
+      const resp = await enviarPeticionSheets("desactivarTriggerCatalogo7AM", {});
+      const info = resp && resp.parsedJson && resp.parsedJson.resultado ? resp.parsedJson.resultado : null;
+      state.triggerCatalogo7AM = {
+        activo: false,
+        hora: "07:00 AM (America/Costa_Rica)",
+        ultimaSync: (info && info.ultimaSync) || (state.triggerCatalogo7AM && state.triggerCatalogo7AM.ultimaSync) || ""
+      };
+      guardarEstadoTrigger7AMLocal();
+      renderizarEstadoTriggerCatalogo7AM();
+      mostrarToast("⏸️ Sincronización diaria de las 7:00 AM desactivada en Google Cloud.", "info");
+    } catch (err) {
+      if (statusEl) statusEl.textContent = "⚠️ Verifica que hayas actualizado google_apps_script.gs en tu Sheets principal.";
+      mostrarToast("Error desactivando trigger: " + err.message, "error");
+    }
     return;
   }
 
@@ -7663,21 +7779,32 @@ async function activarTriggerDiarioCatalogo7AM() {
       catalogoUrl: state.config.catalogoSheetsUrl || DEFAULT_CATALOGO_SHEETS_URL,
       config: obtenerConfigCatalogoPublico()
     });
-    const text = await resp.text().catch(() => "");
-    let json = null;
-    try { json = JSON.parse(text); } catch (e) {}
-    const info = json && json.resultado ? json.resultado : null;
+    const info = resp && resp.parsedJson && resp.parsedJson.resultado ? resp.parsedJson.resultado : null;
     try { localStorage.setItem("inv_ultima_sync_cat_7am", todayStr()); } catch (e) {}
 
-    const msgRes = info && info.ultimaSync
-      ? `✅ Activo diario 7:00 AM • Última sync: ${info.ultimaSync.totalProductos} prod. (${info.ultimaSync.disponibles} con stock, ${info.ultimaSync.bajoPedido} bajo pedido)`
-      : "✅ Trigger diario de las 7:00 AM activo en Google Cloud.";
-    if (statusEl) statusEl.textContent = msgRes;
+    state.triggerCatalogo7AM = {
+      activo: true,
+      hora: "07:00 AM (America/Costa_Rica)",
+      ultimaSync: (info && typeof info.ultimaSync === "string" && info.ultimaSync)
+        || (info && info.detalleSync && info.detalleSync.fecha)
+        || todayStr()
+    };
+    guardarEstadoTrigger7AMLocal();
+    renderizarEstadoTriggerCatalogo7AM();
+
+    const det = info && (info.detalleSync || (info.ultimaSync && typeof info.ultimaSync === "object" ? info.ultimaSync : null));
+    if (statusEl && det && det.totalProductos !== undefined) {
+      statusEl.textContent = `🟢 Activo diario 7:00 AM • Última sync: ${det.totalProductos} prod. (${det.disponibles} con stock, ${det.bajoPedido} bajo pedido)`;
+    }
     mostrarToast("⏰ Sincronización diaria de las 7:00 AM activada en Google Cloud.", "success");
   } catch (err) {
     if (statusEl) statusEl.textContent = "⚠️ Verifica que hayas actualizado google_apps_script.gs en tu Sheets principal.";
     mostrarToast("Error activando trigger: " + err.message, "error");
   }
+}
+
+async function activarTriggerDiarioCatalogo7AM() {
+  return alternarTriggerDiarioCatalogo7AM();
 }
 
 function guardarConfiguracionCatalogo() {
