@@ -978,6 +978,8 @@ function renderizarDashboard() {
   const ventasConMeta = ventasFiltradas.map((v, idx) => {
     const vCod = v.codigo || (v.items && v.items[0] ? v.items[0].codigo : '') || '';
     const vUid = v.id ? `${v.id}_${vCod}_${idx}` : `VTA_ROW_${idx}`;
+    const originalIdx = state.ventas.indexOf(v);
+    const netos = resolverMontosNetosVentaEnListado(v, originalIdx !== -1 ? originalIdx : idx, state.ventas, tc);
     const esPagoLuego = String(v.metodoPago || "").toLowerCase().includes("luego") || String(v.metodoPago || "").toLowerCase().includes("crédito");
     const cuentaAsoc = cuentasMap.get(vUid) || (v.id ? cuentasMap.get(v.id) : null) ||
       (state.cuentas || []).find(cta =>
@@ -990,12 +992,13 @@ function renderizarDashboard() {
 
     const esPagada = (cuentaAsoc && (cuentaAsoc.estado === "Pagado" || parseNum(cuentaAsoc.saldoPendienteCRC, 0) <= 0));
     const esPendienteCobro = (cuentaAsoc && !esPagada) || (esPagoLuego && !esPagada);
-    const saldoPendiente = cuentaAsoc ? parseNum(cuentaAsoc.saldoPendienteCRC, parseNum(v.totalCRC, 0)) : (esPagoLuego ? parseNum(v.totalCRC, 0) : 0);
+    const saldoPendiente = cuentaAsoc ? parseNum(cuentaAsoc.saldoPendienteCRC, netos.totCRC) : (esPagoLuego ? netos.totCRC : 0);
 
     return {
       venta: v,
       idx: idx,
-      originalIdx: state.ventas.indexOf(v),
+      originalIdx: originalIdx,
+      netos: netos,
       cuentaAsociada: cuentaAsoc,
       esPagoLuego: esPagoLuego,
       esPendienteCobro: esPendienteCobro,
@@ -1041,12 +1044,12 @@ function renderizarDashboard() {
     }
   } else {
     const listaFinal = itemsAMostrar.slice(0, 15);
-    recentCont.innerHTML = listaFinal.map(({ venta: v, idx, originalIdx, cuentaAsociada, esPagoLuego, esPendienteCobro, saldoPendiente }) => {
+    recentCont.innerHTML = listaFinal.map(({ venta: v, idx, originalIdx, netos, cuentaAsociada, esPagoLuego, esPendienteCobro, saldoPendiente }) => {
       const fecha = v.fecha ? new Date(v.fecha).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : "";
       const vend = v.vendedor || "Carlos";
       const vendColor = vend === "Daniel" ? "text-violet-400 bg-violet-950/60 border-violet-500/30" : "text-blue-400 bg-blue-950/60 border-blue-500/30";
-      const totCRC = parseNum(v.totalCRC !== undefined ? v.totalCRC : v.totalFinalCRC, 0);
-      const totUSD = parseNum(v.totalUSD, 0);
+      const totCRC = netos ? netos.totCRC : parseNum(v.totalFinalCRC !== undefined ? v.totalFinalCRC : v.totalCRC, 0);
+      const totUSD = netos ? netos.totUSD : parseNum(v.totalUSD, 0);
       const envioCRC = parseNum(v.costoEnvioCRC, 0);
       const envioUSD = parseNum(v.costoEnvioUSD, 0);
 
@@ -1388,7 +1391,7 @@ function facturarPedido(idPedido) {
         costoRefCRC: Number(prod.costoRefCRC || 0),
         cantidad: cant,
         stockMaximo: 9999,
-        inventarioVendedor: vendedorActual
+        inventarioVendedor: vendedorActual === "Consolidado" ? "Carlos" : vendedorActual
       });
     }
   });
@@ -1848,8 +1851,18 @@ function enviarCatalogoWhatsAppDirecto() {
 // ==========================================================================
 
 // --- CRUD Clientes ---
+function clienteAcumulaPuntos(cli) {
+  if (!cli) return true;
+  if (cli.acumulaPuntos === false || cli.acumulaPuntos === 0) return false;
+  if (typeof cli.acumulaPuntos === "string") {
+    const s = cli.acumulaPuntos.trim().toLowerCase();
+    if (s === "no" || s === "false" || s === "0") return false;
+  }
+  return true;
+}
+
 function guardarCliente(obj) {
-  // obj: { nombre, telefono, puntos?, fechaRegistro? }
+  // obj: { nombre, telefono, puntos?, acumulaPuntos?, fechaRegistro? }
   const tel = (obj.telefono || "").trim().replace(/\s+/g, "");
   if (!obj.nombre || !tel) { mostrarToast("Nombre y teléfono son requeridos.", "error"); return null; }
 
@@ -1857,18 +1870,29 @@ function guardarCliente(obj) {
   const existente = Object.values(state.clientes).find(c => c.telefono === tel);
   const id = existente ? existente.id : "CLI-" + Date.now().toString().slice(-8);
   const ahora = new Date().toISOString();
+  const acumulaPuntos = obj.acumulaPuntos !== undefined
+    ? clienteAcumulaPuntos({ acumulaPuntos: obj.acumulaPuntos })
+    : (existente ? clienteAcumulaPuntos(existente) : true);
+  const puntosFinal = acumulaPuntos
+    ? (existente ? (obj.puntos !== undefined ? (Number(obj.puntos) || 0) : (Number(existente.puntos) || 0)) : (Number(obj.puntos) || 0))
+    : 0;
 
   const clienteObj = {
     id,
     nombre: obj.nombre.trim(),
     telefono: tel,
-    puntos: existente ? (obj.puntos !== undefined ? obj.puntos : existente.puntos) : (obj.puntos || 0),
+    puntos: Math.max(0, puntosFinal),
+    acumulaPuntos,
     fechaRegistro: existente ? existente.fechaRegistro : (obj.fechaRegistro || ahora),
     ultimaVenta: existente ? existente.ultimaVenta : null,
     creadoPor: existente ? (existente.creadoPor || "Carlos") : (obj.creadoPor || state.vendedorActual || "Carlos")
   };
 
   state.clientes[id] = clienteObj;
+  if (state.clienteSeleccionado && state.clienteSeleccionado.id === id) {
+    state.clienteSeleccionado = clienteObj;
+    if (!acumulaPuntos) state.descuentoPuntosAplicado = 0;
+  }
   guardarClientesLocal();
   encolarAccionSincronizacion("guardarCliente", { cliente: clienteObj });
   return clienteObj;
@@ -1889,9 +1913,36 @@ function buscarClientesPorQuery(q) {
 
 function actualizarPuntosCliente(id, delta) {
   if (!state.clientes[id]) return;
+  if (!clienteAcumulaPuntos(state.clientes[id])) {
+    state.clientes[id].puntos = 0;
+    guardarClientesLocal();
+    return;
+  }
   state.clientes[id].puntos = Math.max(0, (state.clientes[id].puntos || 0) + delta);
   guardarClientesLocal();
   encolarAccionSincronizacion("actualizarPuntos", { telefono: state.clientes[id].telefono, puntos: state.clientes[id].puntos });
+}
+
+function toggleClienteAcumulaPuntos(id) {
+  const cli = state.clientes && state.clientes[id];
+  if (!cli) return;
+  const nuevoEstado = !clienteAcumulaPuntos(cli);
+  const actualizado = guardarCliente({
+    ...cli,
+    acumulaPuntos: nuevoEstado,
+    puntos: nuevoEstado ? (Number(cli.puntos) || 0) : 0
+  });
+  if (actualizado) {
+    renderizarClientes();
+    renderizarPanelCliente();
+    renderizarCarrito();
+    mostrarToast(
+      nuevoEstado
+        ? `🎁 ${actualizado.nombre}: acumulación de puntos activada.`
+        : `🚫 ${actualizado.nombre}: excluido de puntos (saldo en 0).`,
+      nuevoEstado ? "success" : "info"
+    );
+  }
 }
 
 // --- Selección de cliente en el POS ---
@@ -1936,17 +1987,21 @@ function renderizarPanelCliente() {
   }
 
   const config = state.config;
-  const puntos = cli.puntos || 0;
+  const acumula = clienteAcumulaPuntos(cli);
+  if (!acumula && state.descuentoPuntosAplicado > 0) {
+    state.descuentoPuntosAplicado = 0;
+  }
+  const puntos = acumula ? (cli.puntos || 0) : 0;
   const valorCanje = Math.floor(puntos * (config.puntosValorCRC || 1));
-  const puedesCanjear = puntos >= (config.puntosMinimosCanje || 100);
+  const puedesCanjear = acumula && puntos >= (config.puntosMinimosCanje || 100);
   const yaCanjeado = state.descuentoPuntosAplicado > 0;
 
   panel.classList.remove("hidden");
   panel.innerHTML = `
-    <div class="p-3 bg-amber-950/40 border border-amber-500/40 rounded-2xl space-y-2">
+    <div class="p-3 ${acumula ? "bg-amber-950/40 border-amber-500/40" : "bg-slate-800/80 border-slate-700"} border rounded-2xl space-y-2">
       <div class="flex items-center justify-between">
         <div class="flex items-center gap-2">
-          <span class="w-6 h-6 rounded-full bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-xs">👤</span>
+          <span class="w-6 h-6 rounded-full ${acumula ? "bg-amber-500/20 border-amber-500/40" : "bg-slate-700 border-slate-600"} border flex items-center justify-center text-xs">👤</span>
           <div>
             <div class="font-bold text-white text-xs">${cli.nombre}</div>
             <div class="text-[10px] text-slate-400 font-mono">${cli.telefono}</div>
@@ -1954,6 +2009,7 @@ function renderizarPanelCliente() {
         </div>
         <button onclick="deseleccionarCliente()" class="text-slate-500 hover:text-rose-400 text-xs">✕</button>
       </div>
+      ${acumula ? `
       <div class="flex items-center justify-between text-xs">
         <span class="text-slate-300">Puntos acumulados:</span>
         <span class="font-black text-amber-300 font-mono">${puntos.toLocaleString()} pts <span class="text-amber-500/70 font-normal">(vale ${fmtCRC(valorCanje)})</span></span>
@@ -1971,6 +2027,12 @@ function renderizarPanelCliente() {
       ` : `
       <div class="text-[11px] text-slate-500 text-center">Mínimo ${config.puntosMinimosCanje} puntos para canjear.</div>
       `}
+      ` : `
+      <div class="text-[11px] text-slate-300 bg-slate-900/70 border border-slate-700/80 rounded-xl px-2.5 py-1.5 flex items-center justify-between">
+        <span>🚫 Sin acumulación de puntos</span>
+        <span class="font-mono text-slate-400">0 pts</span>
+      </div>
+      `}
     </div>
   `;
   inicializarIconos();
@@ -1978,6 +2040,10 @@ function renderizarPanelCliente() {
 function abrirModalCanjeoPuntos() {
   const cli = state.clienteSeleccionado;
   if (!cli) return;
+  if (!clienteAcumulaPuntos(cli)) {
+    mostrarToast("Este cliente tiene los puntos deshabilitados.", "info");
+    return;
+  }
   const config = state.config;
   const puntos = cli.puntos || 0;
 
@@ -2056,15 +2122,20 @@ function onClienteInputChange() {
     return;
   }
 
-  dropdown.innerHTML = resultados.map(c => `
-    <div onclick="seleccionarCliente('${c.id}')" class="px-3 py-2.5 hover:bg-slate-700 cursor-pointer flex items-center justify-between gap-2">
-      <div>
-        <div class="text-xs font-bold text-white">${c.nombre}</div>
-        <div class="text-[11px] text-slate-400 font-mono">${c.telefono}</div>
-      </div>
-      <span class="text-[11px] font-bold text-amber-400 font-mono bg-amber-950/40 px-2 py-0.5 rounded-lg">🏅 ${(c.puntos||0).toLocaleString()} pts</span>
-    </div>
-  `).join("") + `
+  dropdown.innerHTML = resultados.map(c => {
+    const acum = clienteAcumulaPuntos(c);
+    const badgePts = acum
+      ? `<span class="text-[11px] font-bold text-amber-400 font-mono bg-amber-950/40 px-2 py-0.5 rounded-lg">🏅 ${(c.puntos||0).toLocaleString()} pts</span>`
+      : `<span class="text-[10px] font-bold text-slate-400 bg-slate-900 border border-slate-700 px-2 py-0.5 rounded-lg">🚫 Sin puntos</span>`;
+    return `
+      <div onclick="seleccionarCliente('${c.id}')" class="px-3 py-2.5 hover:bg-slate-700 cursor-pointer flex items-center justify-between gap-2">
+        <div>
+          <div class="text-xs font-bold text-white">${c.nombre}</div>
+          <div class="text-[11px] text-slate-400 font-mono">${c.telefono}</div>
+        </div>
+        ${badgePts}
+      </div>`;
+  }).join("") + `
     <div onclick="abrirModalNuevoCliente()" class="px-3 py-2 hover:bg-slate-700 cursor-pointer text-indigo-400 font-bold text-xs flex items-center gap-1.5">
       <span>➕ Nuevo cliente</span>
     </div>
@@ -2079,6 +2150,20 @@ function cerrarDropdownCliente(e) {
   }
 }
 
+function onModalClienteAcumulaChange() {
+  const chk = document.getElementById("modalClienteAcumulaPuntos");
+  const ptsInput = document.getElementById("modalClientePuntos");
+  if (!chk || !ptsInput) return;
+  if (!chk.checked) {
+    ptsInput.value = "0";
+    ptsInput.disabled = true;
+    ptsInput.classList.add("opacity-50");
+  } else {
+    ptsInput.disabled = false;
+    ptsInput.classList.remove("opacity-50");
+  }
+}
+
 function abrirModalNuevoCliente(prefillNombre = "") {
   _editandoClienteId = null;
   const dd = document.getElementById("clienteDropdown");
@@ -2088,6 +2173,9 @@ function abrirModalNuevoCliente(prefillNombre = "") {
   document.getElementById("modalClienteNombre").value = typeof prefillNombre === "string" ? prefillNombre : "";
   document.getElementById("modalClienteTelefono").value = "";
   document.getElementById("modalClientePuntos").value = "0";
+  const chkAcum = document.getElementById("modalClienteAcumulaPuntos");
+  if (chkAcum) chkAcum.checked = true;
+  onModalClienteAcumulaChange();
   document.getElementById("modalClienteId").textContent = "Nuevo cliente";
   document.getElementById("btnEliminarCliente").classList.add("hidden");
 
@@ -2107,9 +2195,13 @@ function abrirModalEditarCliente(id) {
   const cli = state.clientes[id];
   if (!cli) return;
 
+  const acum = clienteAcumulaPuntos(cli);
   document.getElementById("modalClienteNombre").value = cli.nombre;
   document.getElementById("modalClienteTelefono").value = cli.telefono;
-  document.getElementById("modalClientePuntos").value = cli.puntos || 0;
+  document.getElementById("modalClientePuntos").value = acum ? (cli.puntos || 0) : 0;
+  const chkAcum = document.getElementById("modalClienteAcumulaPuntos");
+  if (chkAcum) chkAcum.checked = acum;
+  onModalClienteAcumulaChange();
   document.getElementById("modalClienteId").textContent = cli.id;
   document.getElementById("btnEliminarCliente").classList.remove("hidden");
 
@@ -2262,16 +2354,18 @@ function guardarClienteForm() {
   const nombreInput = document.getElementById("modalClienteNombre");
   const telInput = document.getElementById("modalClienteTelefono");
   const puntosInput = document.getElementById("modalClientePuntos");
+  const chkAcum = document.getElementById("modalClienteAcumulaPuntos");
 
   const nombre = (nombreInput?.value || "").trim();
   const telefono = (telInput?.value || "").trim();
-  const puntos = parseInt(puntosInput?.value) || 0;
+  const acumulaPuntos = chkAcum ? !!chkAcum.checked : true;
+  const puntos = acumulaPuntos ? (parseInt(puntosInput?.value) || 0) : 0;
 
   if (!nombre || !telefono) { mostrarToast("Nombre y teléfono son requeridos.", "error"); return; }
 
   const clienteObj = _editandoClienteId
-    ? { ...(state.clientes[_editandoClienteId] || {}), nombre, telefono, puntos }
-    : { nombre, telefono, puntos };
+    ? { ...(state.clientes[_editandoClienteId] || {}), nombre, telefono, puntos, acumulaPuntos }
+    : { nombre, telefono, puntos, acumulaPuntos };
 
   const guardado = guardarCliente(clienteObj);
   cerrarModalCliente();
@@ -2288,9 +2382,12 @@ function cerrarModalCliente() {
   const nombreInput = document.getElementById("modalClienteNombre");
   const telInput = document.getElementById("modalClienteTelefono");
   const puntosInput = document.getElementById("modalClientePuntos");
+  const chkAcum = document.getElementById("modalClienteAcumulaPuntos");
   if (nombreInput) nombreInput.value = "";
   if (telInput) telInput.value = "";
   if (puntosInput) puntosInput.value = "0";
+  if (chkAcum) chkAcum.checked = true;
+  onModalClienteAcumulaChange();
 
   const modal = document.getElementById("modalCliente");
   if (modal) {
@@ -2340,11 +2437,12 @@ function renderizarClientes() {
 
   cont.innerHTML = lista.map(c => {
     const ultimaVenta = c.ultimaVenta ? new Date(c.ultimaVenta).toLocaleDateString() : "—";
-    const puntos = c.puntos || 0;
+    const acum = clienteAcumulaPuntos(c);
+    const puntos = acum ? (c.puntos || 0) : 0;
     const valorPuntos = puntos * (state.config.puntosValorCRC || 1);
     return `
-      <div onclick="abrirModalEditarCliente('${c.id}')" class="p-3 bg-slate-800/90 border border-slate-700/80 rounded-2xl flex items-center gap-3 cursor-pointer hover:bg-slate-800 active:scale-[0.99] transition-all">
-        <div class="w-10 h-10 rounded-full bg-indigo-900/60 border border-indigo-500/30 flex items-center justify-center shrink-0 text-lg font-black text-indigo-300">
+      <div onclick="abrirModalEditarCliente('${c.id}')" class="p-3 bg-slate-800/90 border ${acum ? "border-slate-700/80" : "border-slate-800 opacity-85"} rounded-2xl flex items-center gap-3 cursor-pointer hover:bg-slate-800 active:scale-[0.99] transition-all">
+        <div class="w-10 h-10 rounded-full ${acum ? "bg-indigo-900/60 border-indigo-500/30 text-indigo-300" : "bg-slate-800 border-slate-700 text-slate-400"} border flex items-center justify-center shrink-0 text-lg font-black">
           ${c.nombre.charAt(0).toUpperCase()}
         </div>
         <div class="flex-1 min-w-0">
@@ -2352,9 +2450,18 @@ function renderizarClientes() {
           <div class="text-[11px] text-slate-400 font-mono">${c.telefono} • Última: ${ultimaVenta}</div>
           ${c.creadoPor ? `<div class="text-[10px] text-slate-500 font-mono">👤 Registrado por: <b class="text-slate-300">${c.creadoPor}</b></div>` : ''}
         </div>
-        <div class="text-right shrink-0">
-          <div class="text-sm font-black text-amber-400 font-mono">🏅 ${puntos.toLocaleString()}</div>
-          <div class="text-[10px] text-slate-500">${fmtCRC(valorPuntos)}</div>
+        <div class="text-right shrink-0 flex flex-col items-end gap-1">
+          ${acum ? `
+            <div class="text-sm font-black text-amber-400 font-mono">🏅 ${puntos.toLocaleString()}</div>
+            <div class="text-[10px] text-slate-500">${fmtCRC(valorPuntos)}</div>
+          ` : `
+            <div class="text-[11px] font-bold text-slate-400 font-mono">🚫 0 pts</div>
+          `}
+          <label onclick="event.stopPropagation()" class="inline-flex items-center gap-1.5 text-[10px] font-bold ${acum ? "text-emerald-300" : "text-slate-400"} cursor-pointer select-none">
+            <input type="checkbox" ${acum ? "checked" : ""} onchange="toggleClienteAcumulaPuntos('${c.id}')"
+              class="w-3.5 h-3.5 rounded accent-amber-400 cursor-pointer">
+            <span>${acum ? "Puntos sí" : "Sin puntos"}</span>
+          </label>
         </div>
       </div>
     `;
@@ -4194,8 +4301,8 @@ function pasarVentaIndividualACuentasPorCobrar(idxVenta) {
     return;
   }
 
-  const totCRC = Number(v.totalCRC || (v.totalFinalCRC || 0));
-  const totUSD = Number(v.totalUSD || 0);
+  const tc = Number(state.config.tipoCambio || 500);
+  const { totCRC, totUSD, descRowCRC } = resolverMontosNetosVentaEnListado(v, idxVenta, state.ventas, tc);
   const cliNombre = v.cliente || "Cliente General";
   
   if (!cliNombre || cliNombre.toLowerCase() === "cliente general") {
@@ -4216,11 +4323,10 @@ function pasarVentaIndividualACuentasPorCobrar(idxVenta) {
   }
 
   const envioVentaCRC = parseNum(v.costoEnvioCRC, 0);
-  const tc = Number(state.config.tipoCambio || 500);
   const envioVentaUSD = parseNum(v.costoEnvioUSD, 0) || (tc > 0 ? envioVentaCRC / tc : 0);
 
   const cuentaObj = {
-    id: "CTA-" + Date.now().toString().slice(-6) + Math.floor(Math.random() * 90 + 10),
+    id: "CTA-" + Date.now().toString().slice(-6) + "-" + idxVenta + "-" + Math.floor(Math.random() * 90 + 10),
     fecha: v.fecha || new Date().toISOString(),
     tipo: "Por Cobrar",
     entidad: cliNombre,
@@ -4231,12 +4337,13 @@ function pasarVentaIndividualACuentasPorCobrar(idxVenta) {
     montoTotalUSD: totUSD,
     saldoPendienteCRC: totCRC,
     saldoPendienteUSD: totUSD,
+    descuentoPuntosCRC: descRowCRC,
     costoEnvioCRC: envioVentaCRC,
     costoEnvioUSD: envioVentaUSD,
-    estado: "Pendiente",
+    estado: totCRC <= 0 ? "Pagado" : "Pendiente",
     fechaVencimiento: "",
     vendedor: v.vendedor || "Carlos",
-    notas: `Movimiento: ${cantProd}x ${nombreProd} (${v.metodoPago || 'Efectivo'})${envioVentaCRC > 0 ? ` [Envío: ₡${envioVentaCRC}]` : ''}`
+    notas: `Movimiento: ${cantProd}x ${nombreProd} (${v.metodoPago || 'Efectivo'})${descRowCRC > 0 ? ` [Desc. Puntos: -₡${descRowCRC}]` : ''}${envioVentaCRC > 0 ? ` [Envío: ₡${envioVentaCRC}]` : ''}`
   };
 
   if (!state.cuentas) state.cuentas = [];
@@ -4914,6 +5021,155 @@ function calcularCambio() {
   }
 }
 
+/**
+ * Resuelve monto CRC neto, monto USD neto y descuento de puntos proporcional
+ * para una entrada de `state.ventas` (ya sea factura agrupada local o fila
+ * individual de producto descargada de Google Sheets).
+ */
+function resolverMontosNetosVentaEnListado(v, idxVenta = -1, todasLasVentas = state.ventas, tc = 500) {
+  const tcSeguro = Number(tc) > 0 ? Number(tc) : 500;
+  if (!v) return { totCRC: 0, totUSD: 0, descRowCRC: 0 };
+
+  if (v.totalFinalCRC !== undefined) {
+    const brutoCRC = parseNum(v.totalCRC, 0);
+    const totCRC = Math.max(0, parseNum(v.totalFinalCRC, brutoCRC));
+    const descRowCRC = Math.max(0, brutoCRC - totCRC);
+    const factor = brutoCRC > 0 ? (totCRC / brutoCRC) : 1;
+    const brutoUSD = parseNum(v.totalBrutoUSD !== undefined ? v.totalBrutoUSD : v.totalUSD, tcSeguro > 0 ? (brutoCRC / tcSeguro) : 0);
+    const totUSD = descRowCRC > 0 ? Math.round((brutoUSD * factor) * 100) / 100 : parseNum(v.totalUSD, 0);
+    return { totCRC, totUSD, descRowCRC };
+  }
+
+  const brutoRowCRC = parseNum(v.totalCRC, 0);
+  const brutoRowUSD = parseNum(v.totalUSD, tcSeguro > 0 ? (brutoRowCRC / tcSeguro) : 0);
+  const descLocalFila = Math.max(0, parseNum(v.descuentoPuntos, 0));
+
+  if (v.id && Array.isArray(todasLasVentas)) {
+    const filasMismaVenta = [];
+    let descMaxVenta = descLocalFila;
+    todasLasVentas.forEach((row, rIdx) => {
+      if (row && String(row.id || "") === String(v.id)) {
+        filasMismaVenta.push({ row, rIdx });
+        const d = Math.max(0, parseNum(row.descuentoPuntos, 0));
+        if (d > descMaxVenta) descMaxVenta = d;
+      }
+    });
+
+    if (filasMismaVenta.length > 0 && descMaxVenta > 0) {
+      const dist = distribuirMontosConDescuentoPuntos(
+        filasMismaVenta.map(f => f.row),
+        filasMismaVenta.reduce((s, f) => s + parseNum(f.row.totalCRC, 0), 0),
+        descMaxVenta,
+        0,
+        tcSeguro
+      );
+      const pos = filasMismaVenta.findIndex(f => (idxVenta >= 0 && f.rIdx === idxVenta) || f.row === v);
+      if (pos !== -1 && dist.items[pos]) {
+        return {
+          totCRC: dist.items[pos].subFinalCRC,
+          totUSD: dist.items[pos].subFinalUSD,
+          descRowCRC: dist.items[pos].descuentoCRC
+        };
+      }
+    }
+  }
+
+  const aplicado = Math.min(brutoRowCRC, descLocalFila);
+  const totCRC = Math.max(0, brutoRowCRC - aplicado);
+  const factor = brutoRowCRC > 0 ? (totCRC / brutoRowCRC) : 1;
+  const totUSD = aplicado > 0 ? Math.round((brutoRowUSD * factor) * 100) / 100 : brutoRowUSD;
+  return { totCRC, totUSD, descRowCRC: aplicado };
+}
+
+function distribuirMontosConDescuentoPuntos(items, totalBrutoCRCInput, descuentoPuntosCRC, envioTotalCRC = 0, tc = 500) {
+  const lista = Array.isArray(items) ? items : [];
+  const tcSeguro = Number(tc) > 0 ? Number(tc) : 500;
+  const brutosCRC = lista.map(it => {
+    if (it && it.totalCRC !== undefined && it.cantidad === undefined) {
+      return Math.max(0, parseNum(it.totalCRC, 0));
+    }
+    const cant = Number(it?.cantidad) > 0 ? Number(it.cantidad) : 1;
+    const pCRC = parseNum(it?.precioVentaCRC !== undefined ? it.precioVentaCRC : (it?.precioCRC !== undefined ? it.precioCRC : 0), 0);
+    const fallbackSub = parseNum(it?.subtotalCRC !== undefined ? it.subtotalCRC : it?.totalCRC, 0);
+    return Math.max(0, (pCRC > 0 ? cant * pCRC : fallbackSub));
+  });
+  const totalBrutoCRC = totalBrutoCRCInput !== undefined && totalBrutoCRCInput !== null
+    ? Math.max(0, Number(totalBrutoCRCInput) || 0)
+    : brutosCRC.reduce((s, v) => s + v, 0);
+
+  const descuentoAplicado = Math.min(totalBrutoCRC, Math.max(0, Number(descuentoPuntosCRC) || 0));
+  const totalFinalCRC = Math.max(0, totalBrutoCRC - descuentoAplicado);
+  const factorDescuento = totalBrutoCRC > 0 ? (totalFinalCRC / totalBrutoCRC) : 1;
+
+  const brutosUSD = lista.map((it, idx) => {
+    if (it && it.totalUSD !== undefined && it.cantidad === undefined) {
+      const val = parseNum(it.totalUSD, 0);
+      return val > 0 ? val : (brutosCRC[idx] / tcSeguro);
+    }
+    const cant = Number(it?.cantidad) > 0 ? Number(it.cantidad) : 1;
+    const pUSD = parseNum(it?.precioVentaUSD !== undefined ? it.precioVentaUSD : (it?.precioUSD !== undefined ? it.precioUSD : 0), 0);
+    if (pUSD > 0) return cant * pUSD;
+    const subUSD = parseNum(it?.subtotalUSD !== undefined ? it.subtotalUSD : it?.totalUSD, 0);
+    return subUSD > 0 ? subUSD : (brutosCRC[idx] / tcSeguro);
+  });
+  const totalBrutoUSD = brutosUSD.reduce((s, v) => s + v, 0);
+  const totalFinalUSD = totalBrutoCRC > 0
+    ? Math.round((totalBrutoUSD * factorDescuento) * 100) / 100
+    : 0;
+  const envioTotal = Math.max(0, Number(envioTotalCRC) || 0);
+
+  let acumCRC = 0;
+  let acumDescCRC = 0;
+  let acumUSD = 0;
+  let acumEnvioCRC = 0;
+
+  const itemsDist = lista.map((it, idx) => {
+    const esUltimo = idx === lista.length - 1;
+    const subBrutoCRC = brutosCRC[idx];
+    const subBrutoUSD = brutosUSD[idx];
+
+    let subFinalCRC, descuentoCRC, subFinalUSD, envioCRC;
+    if (esUltimo) {
+      subFinalCRC = Math.max(0, totalFinalCRC - acumCRC);
+      descuentoCRC = Math.max(0, descuentoAplicado - acumDescCRC);
+      subFinalUSD = Math.max(0, Math.round((totalFinalUSD - acumUSD) * 100) / 100);
+      envioCRC = envioTotal > 0 ? Math.max(0, envioTotal - acumEnvioCRC) : 0;
+    } else {
+      subFinalCRC = Math.round(subBrutoCRC * factorDescuento);
+      descuentoCRC = Math.max(0, subBrutoCRC - subFinalCRC);
+      subFinalUSD = Math.round((subBrutoUSD * factorDescuento) * 100) / 100;
+      const propSub = totalFinalCRC > 0 ? (subFinalCRC / totalFinalCRC) : (lista.length > 0 ? 1 / lista.length : 0);
+      envioCRC = Math.round(envioTotal * propSub);
+    }
+
+    acumCRC += subFinalCRC;
+    acumDescCRC += descuentoCRC;
+    acumUSD += subFinalUSD;
+    acumEnvioCRC += envioCRC;
+
+    return {
+      item: it,
+      subBrutoCRC,
+      subFinalCRC,
+      descuentoCRC,
+      subBrutoUSD,
+      subFinalUSD,
+      envioCRC,
+      envioUSD: tcSeguro > 0 ? (envioCRC / tcSeguro) : 0
+    };
+  });
+
+  return {
+    totalBrutoCRC,
+    totalBrutoUSD,
+    descuentoPuntos: descuentoAplicado,
+    totalFinalCRC,
+    totalFinalUSD,
+    factorDescuento,
+    items: itemsDist
+  };
+}
+
 async function completarVenta() {
   if (state.modoPOS === "pedido") {
     return guardarPedidoCliente();
@@ -4943,14 +5199,16 @@ async function completarVenta() {
     gananciaUSD += (subUSD - cUSD);
   });
 
-  // --- Descuento y puntos ---
-  const descuentoPuntos = state.descuentoPuntosAplicado || 0;
-  const puntosCanjados = Math.floor(descuentoPuntos / (state.config.puntosValorCRC || 1));
-  const totalFinalCRC = Math.max(0, totalBrutoCRC - descuentoPuntos);
-  const puntosGanados = Math.floor(totalFinalCRC / (state.config.puntosRazonCRC || 100));
-
-  // --- Nombre/ID de cliente ---
+  // --- Nombre/ID de cliente y exclusión de puntos ---
   const cli = state.clienteSeleccionado;
+  const clienteExcluidoPuntos = !!(cli && !clienteAcumulaPuntos(cli));
+
+  // --- Descuento y puntos ---
+  const descuentoPuntos = clienteExcluidoPuntos ? 0 : Math.min(totalBrutoCRC, Math.max(0, Number(state.descuentoPuntosAplicado) || 0));
+  const puntosCanjados = clienteExcluidoPuntos ? 0 : Math.floor(descuentoPuntos / (state.config.puntosValorCRC || 1));
+  const totalFinalCRC = Math.max(0, totalBrutoCRC - descuentoPuntos);
+  const puntosGanados = clienteExcluidoPuntos ? 0 : Math.floor(totalFinalCRC / (state.config.puntosRazonCRC || 100));
+
   const clienteInputVal = document.getElementById("posClienteInput")?.value?.trim();
   const clienteNombre = cli ? cli.nombre : (clienteInputVal || "Cliente General");
   const clienteId = cli ? cli.id : null;
@@ -4980,6 +5238,11 @@ async function completarVenta() {
   // --- Puntos previos del cliente (antes de acreditar esta compra) ---
   const puntosPrevios = cli ? (Number(state.clientes[cli.id]?.puntos) || 0) : 0;
 
+  const factorVentaUSD = totalBrutoCRC > 0 ? (totalFinalCRC / totalBrutoCRC) : 1;
+  const totalFinalUSD = descuentoPuntos > 0
+    ? Math.round((totalUSD * factorVentaUSD) * 100) / 100
+    : totalUSD;
+
   const ventaObj = {
     id: idVenta,
     fecha: new Date().toISOString(),
@@ -4988,9 +5251,13 @@ async function completarVenta() {
       const pCRC = Number(it.precioVentaCRC !== undefined ? it.precioVentaCRC : (it.precioCRC || 0));
       const pUSD = Number(it.precioVentaUSD !== undefined ? it.precioVentaUSD : (it.precioUSD || 0));
       const cant = Number(it.cantidad || 1);
+      const codNorm = String(it.codigo || "").trim().toUpperCase();
+      const invVendItem = it.inventarioVendedor && it.inventarioVendedor !== "Consolidado"
+        ? it.inventarioVendedor
+        : (vendedor === "Consolidado" ? "Carlos" : vendedor);
       return {
-        codigo: it.codigo,
-        nombre: it.nombre || it.codigo,
+        codigo: codNorm,
+        nombre: it.nombre || codNorm,
         imagenUrl: it.imagenUrl || "",
         cantidad: cant,
         precioVentaCRC: pCRC,
@@ -5005,16 +5272,17 @@ async function completarVenta() {
         subtotalUSD: cant * pUSD,
         _precioEditado: !!it._precioEditado,
         precioOriginalCRC: it.precioOriginalCRC !== undefined ? it.precioOriginalCRC : pCRC,
-        inventarioVendedor: it.inventarioVendedor || vendedor
+        inventarioVendedor: invVendItem
       };
     }),
     totalCRC: totalBrutoCRC,
     totalFinalCRC,
-    totalUSD,
+    totalBrutoUSD: totalUSD,
+    totalUSD: totalFinalUSD,
     costoEnvioCRC: envioVentaCRC,
     costoEnvioUSD: envioVentaUSD,
     gananciaCRC: (gananciaCRC - descuentoPuntos) - envioVentaCRC,
-    gananciaUSD: gananciaUSD - envioVentaUSD,
+    gananciaUSD: (totalFinalUSD - (totalUSD - gananciaUSD)) - envioVentaUSD,
     cliente: clienteNombre,
     clienteId,
     clienteTelefono,
@@ -5023,6 +5291,7 @@ async function completarVenta() {
     puntosGanados,
     puntosCanjados,
     puntosPrevios,
+    sinPuntos: clienteExcluidoPuntos,
     // --- Trazabilidad de pedidos preventa y apartados ---
     facturadoPor: vendedor,                                           // Quien facturó (Carlos/Daniel)
     pedidoOrigenId: state.pedidoEnFacturacion || localStorage.getItem("inv_pedido_en_facturacion") || state.apartadoEnFacturacion || localStorage.getItem("inv_apartado_en_facturacion") || "", // ID del pedido o apartado original
@@ -5031,38 +5300,50 @@ async function completarVenta() {
     esDeApartado: !!(state.apartadoEnFacturacion || localStorage.getItem("inv_apartado_en_facturacion"))
   };
 
-  // --- Actualizar puntos del cliente ---
-  if (cli) {
-    state.clientes[cli.id].ultimaVenta = ventaObj.fecha;
-    actualizarPuntosCliente(cli.id, puntosGanados - puntosCanjados);
-  }
-
   state.ventas.unshift(ventaObj);
   guardarVentasLocal();
   state.ultimaVentaCompletada = ventaObj;
 
+  // Encolar SIEMPRE registrarVenta primero para garantizar rebajo de inventario antes de puntos, CxC o entregas
+  encolarAccionSincronizacion("registrarVenta", { venta: ventaObj });
+
+  // --- Actualizar puntos del cliente ---
+  if (cli) {
+    state.clientes[cli.id].ultimaVenta = ventaObj.fecha;
+    if (!clienteExcluidoPuntos) {
+      actualizarPuntosCliente(cli.id, puntosGanados - puntosCanjados);
+    } else {
+      state.clientes[cli.id].puntos = 0;
+      guardarClientesLocal();
+    }
+  }
+
   // --- Si es "Pago Luego", crear automáticamente registro en Cuentas por Cobrar POR CADA PRODUCTO ---
   if (state.metodoPagoSeleccionado === "Pago Luego") {
     if (!state.cuentas) state.cuentas = [];
-    
-    // Proporción de descuento de puntos si hubo
-    const factorDescuento = totalBrutoCRC > 0 ? (totalFinalCRC / totalBrutoCRC) : 1;
-    
-    ventaObj.items.forEach((it, itIdx) => {
-      const itSubBrutoCRC = it.cantidad * it.precioVentaCRC;
-      const itSubCRC = Math.round(itSubBrutoCRC * factorDescuento);
-      const itSubUSD = it.cantidad * it.precioVentaUSD;
+
+    const distCxc = distribuirMontosConDescuentoPuntos(
+      ventaObj.items,
+      totalBrutoCRC,
+      descuentoPuntos,
+      envioVentaCRC,
+      tcActual
+    );
+    const tsCta = Date.now().toString().slice(-6);
+
+    distCxc.items.forEach((dist, itIdx) => {
+      const it = dist.item;
+      const itSubCRC = dist.subFinalCRC;
+      const itSubUSD = dist.subFinalUSD;
+      const itDescCRC = dist.descuentoCRC;
+      const itEnvioCRC = dist.envioCRC;
+      const itEnvioUSD = dist.envioUSD;
       const itCod = it.codigo || `PROD_${itIdx}`;
       const itUid = `${idVenta}_${itCod}_${itIdx}`;
       const uniqueSuffix = Math.floor(Math.random() * 900 + 100);
 
-      // Calcular envío proporcional por ítem
-      const propSub = totalFinalCRC > 0 ? (itSubCRC / totalFinalCRC) : (1 / ventaObj.items.length);
-      const itEnvioCRC = Math.round(envioVentaCRC * propSub);
-      const itEnvioUSD = tcActual > 0 ? (itEnvioCRC / tcActual) : 0;
-
       const cuentaObj = {
-        id: "CTA-" + Date.now().toString().slice(-6) + uniqueSuffix,
+        id: `CTA-${tsCta}-${itIdx + 1}-${uniqueSuffix}`,
         fecha: ventaObj.fecha,
         tipo: "Por Cobrar",
         entidad: clienteNombre,
@@ -5073,14 +5354,14 @@ async function completarVenta() {
         montoTotalUSD: itSubUSD,
         saldoPendienteCRC: itSubCRC,
         saldoPendienteUSD: itSubUSD,
+        descuentoPuntosCRC: itDescCRC,
         costoEnvioCRC: itEnvioCRC,   // Envío proporcional para descuento interno
         costoEnvioUSD: itEnvioUSD,
-        estado: "Pendiente",
+        estado: itSubCRC <= 0 ? "Pagado" : "Pendiente",
         fechaVencimiento: "",
         vendedor,
-        notas: `Venta POS: ${it.cantidad}x ${it.nombre} (${idVenta})${itEnvioCRC > 0 ? ` [Envío: ₡${itEnvioCRC}]` : ''}`
+        notas: `Venta POS: ${it.cantidad}x ${it.nombre} (${idVenta})${itDescCRC > 0 ? ` [Desc. Puntos: -₡${itDescCRC}]` : ''}${itEnvioCRC > 0 ? ` [Envío: ₡${itEnvioCRC}]` : ''}`
       };
-
 
       state.cuentas.unshift(cuentaObj);
       encolarAccionSincronizacion("registrarCuenta", { cuenta: cuentaObj });
@@ -5154,9 +5435,6 @@ async function completarVenta() {
   registrarActividadCronometro();
 
   abrirModalRecibo(ventaObj);
-
-  // Encolar y sincronizar con Google Sheets
-  encolarAccionSincronizacion("registrarVenta", { venta: ventaObj });
 }
 
 // ==========================================================================
@@ -5387,7 +5665,8 @@ function abrirModalRecibo(venta, esPedido = false) {
     totalCRCEl.textContent = `${totalBotellas} botella(s)`;
     totalUSDEl.textContent = "(Encargo al proveedor)";
   } else {
-    totalCRCEl.textContent = fmtCRC(venta.totalFinalCRC || venta.totalCRC);
+    const netCRC = venta.totalFinalCRC !== undefined ? venta.totalFinalCRC : venta.totalCRC;
+    totalCRCEl.textContent = fmtCRC(netCRC);
     totalUSDEl.textContent = `(${fmtUSD(venta.totalUSD)} USD)`;
   }
 
@@ -5399,15 +5678,21 @@ function abrirModalRecibo(venta, esPedido = false) {
         ? state.clientes[venta.clienteId]
         : Object.values(state.clientes || {}).find(c => String(c.nombre || "").trim().toLowerCase() === String(venta.cliente || "").trim().toLowerCase()
             && String(venta.cliente || "").toLowerCase() !== "cliente general");
-      const ganM = Number(venta.puntosGanados) || 0; // real: se calcula en cada venta
-      let prevM = (venta.puntosPrevios !== undefined && venta.puntosPrevios !== null) ? (Number(venta.puntosPrevios) || 0) : 0;
-      if ((venta.puntosPrevios === undefined || venta.puntosPrevios === null) && cliRegM) {
-        prevM = Math.max(0, (Number(cliRegM.puntos) || 0) - ganM + (Number(venta.puntosCanjados) || 0));
+      const clienteSinPuntosM = !!(venta.sinPuntos || (cliRegM && !clienteAcumulaPuntos(cliRegM)));
+      if (clienteSinPuntosM) {
+        puntosRow.classList.add("hidden");
+        puntosRow.classList.remove("flex");
+      } else {
+        const ganM = Number(venta.puntosGanados) || 0; // real: se calcula en cada venta
+        let prevM = (venta.puntosPrevios !== undefined && venta.puntosPrevios !== null) ? (Number(venta.puntosPrevios) || 0) : 0;
+        if ((venta.puntosPrevios === undefined || venta.puntosPrevios === null) && cliRegM) {
+          prevM = Math.max(0, (Number(cliRegM.puntos) || 0) - ganM + (Number(venta.puntosCanjados) || 0));
+        }
+        if (!cliRegM) prevM = 0;
+        puntosRow.classList.remove("hidden");
+        puntosRow.classList.add("flex");
+        puntosGanadosEl.textContent = `+${ganM.toLocaleString()} pts • Acumulado: ${prevM.toLocaleString()} • Saldo: ${cliRegM ? Math.max(0, Number(cliRegM.puntos) || 0).toLocaleString() : "0 (no registrado)"} (${venta.cliente || 'Cliente'})`;
       }
-      if (!cliRegM) prevM = 0;
-      puntosRow.classList.remove("hidden");
-      puntosRow.classList.add("flex");
-      puntosGanadosEl.textContent = `+${ganM.toLocaleString()} pts • Acumulado: ${prevM.toLocaleString()} • Saldo: ${cliRegM ? Math.max(0, Number(cliRegM.puntos) || 0).toLocaleString() : "0 (no registrado)"} (${venta.cliente || 'Cliente'})`;
     } else {
       puntosRow.classList.add("hidden");
       puntosRow.classList.remove("flex");
@@ -5416,14 +5701,20 @@ function abrirModalRecibo(venta, esPedido = false) {
 
   const itemsCont = document.getElementById("reciboItems");
   if (itemsCont) {
+    const descRecibo = !esPedido ? (parseNum(venta.descuentoPuntos, 0)) : 0;
     itemsCont.innerHTML = venta.items.map(i => `
       <div class="flex justify-between py-1 font-mono">
         <div>
           <span class="font-bold text-amber-600 font-sans">${i.cantidad}x</span> ${i.nombre}
         </div>
-        <span class="font-bold ${esPedido ? 'text-amber-600' : 'text-slate-800'}">${esPedido ? `${i.cantidad} unids` : fmtCRC(i.cantidad * i.precioVentaCRC)}</span>
+        <span class="font-bold ${esPedido ? 'text-amber-600' : 'text-slate-800'}">${esPedido ? `${i.cantidad} unids` : fmtCRC(i.subtotalCRC !== undefined ? i.subtotalCRC : (i.cantidad * (i.precioVentaCRC !== undefined ? i.precioVentaCRC : (i.precioCRC || 0))))}</span>
       </div>
-    `).join("");
+    `).join("") + (descRecibo > 0 ? `
+      <div class="flex justify-between py-1 font-mono border-t border-dashed border-gray-300 mt-1 pt-1 text-emerald-700">
+        <span class="font-sans font-bold">🎁 Descuento Puntos</span>
+        <span class="font-bold">-${fmtCRC(descRecibo)}</span>
+      </div>
+    ` : "");
   }
 
   // --- Trazabilidad de pedido preventa ---
@@ -5497,23 +5788,26 @@ function compartirReciboWhatsApp() {
       ? state.clientes[v.clienteId]
       : Object.values(state.clientes || {}).find(c => String(c.nombre || "").trim().toLowerCase() === String(v.cliente || "").trim().toLowerCase()
           && String(v.cliente || "").toLowerCase() !== "cliente general");
-    const gan = Number(v.puntosGanados) || 0; // real: se calcula en cada venta
-    const canj = cliReg ? (Number(v.puntosCanjados) || 0) : 0;
-    let prev = (v.puntosPrevios !== undefined && v.puntosPrevios !== null) ? (Number(v.puntosPrevios) || 0) : 0;
-    if ((v.puntosPrevios === undefined || v.puntosPrevios === null) && cliReg) {
-      prev = Math.max(0, (Number(cliReg.puntos) || 0) - gan + canj);
+    const clienteSinPuntos = !!(v.sinPuntos || (cliReg && !clienteAcumulaPuntos(cliReg)));
+    if (!clienteSinPuntos) {
+      const gan = Number(v.puntosGanados) || 0; // real: se calcula en cada venta
+      const canj = cliReg ? (Number(v.puntosCanjados) || 0) : 0;
+      let prev = (v.puntosPrevios !== undefined && v.puntosPrevios !== null) ? (Number(v.puntosPrevios) || 0) : 0;
+      if ((v.puntosPrevios === undefined || v.puntosPrevios === null) && cliReg) {
+        prev = Math.max(0, (Number(cliReg.puntos) || 0) - gan + canj);
+      }
+      if (!cliReg) prev = 0;
+      texto += `🎁 *PUNTOS DE FIDELIDAD:*\n`;
+      texto += `En esta compra acumulaste: *${gan.toLocaleString()} puntos*\n`;
+      texto += `Ya tenías acumulado: *${prev.toLocaleString()} puntos*\n`;
+      if (cliReg) {
+        const saldo = Math.max(0, (Number(cliReg.puntos) || 0));
+        texto += `Nuevo saldo: *${saldo.toLocaleString()} puntos*\n`;
+      } else {
+        texto += `⚠️ Cliente no registrado: los puntos no se acumulan.\n`;
+      }
+      texto += `💡 *Recuerda que al tener 4500 puntos acumulados puedes redimirlos.*\n`;
     }
-    if (!cliReg) prev = 0;
-    texto += `🎁 *PUNTOS DE FIDELIDAD:*\n`;
-    texto += `En esta compra acumulaste: *${gan.toLocaleString()} puntos*\n`;
-    texto += `Ya tenías acumulado: *${prev.toLocaleString()} puntos*\n`;
-    if (cliReg) {
-      const saldo = Math.max(0, (Number(cliReg.puntos) || 0));
-      texto += `Nuevo saldo: *${saldo.toLocaleString()} puntos*\n`;
-    } else {
-      texto += `⚠️ Cliente no registrado: los puntos no se acumulan.\n`;
-    }
-    texto += `💡 *Recuerda que al tener 4500 puntos acumulados puedes redimirlos.*\n`;
   }
 
   texto += `--------------------------------\n`;
@@ -5523,7 +5817,7 @@ function compartirReciboWhatsApp() {
     texto += `¡Hemos anotado tu pedido de licores! Te contactaremos tan pronto las tengamos disponibles. 🍷\n\n`;
   } else {
     texto += `💳 *Método de Pago:* ${v.metodoPago || "Efectivo"}\n`;
-    texto += `💵 *TOTAL CRC:* ${fmtCRC(v.totalFinalCRC || v.totalCRC)}\n`;
+    texto += `💵 *TOTAL CRC:* ${fmtCRC(v.totalFinalCRC !== undefined ? v.totalFinalCRC : v.totalCRC)}\n`;
     texto += `💵 *TOTAL USD:* ${fmtUSD(v.totalUSD)}\n\n`;
     texto += `¡Muchas gracias por su preferencia! 🍷\n\n`;
   }
@@ -5830,6 +6124,8 @@ function obtenerListaVentasConsolidadas() {
         metodoPago: v.metodoPago || "Efectivo",
         totalCRC: 0,
         totalUSD: 0,
+        totalBrutoUSD: 0,
+        descuentoPuntos: 0,
         costoEnvioCRC: 0,
         costoEnvioUSD: 0,
         facturadoPor: v.facturadoPor || "",
@@ -5848,9 +6144,12 @@ function obtenerListaVentasConsolidadas() {
     const envUSD = parseNum(v.costoEnvioUSD, 0);
     if (envCRC > sale.costoEnvioCRC) sale.costoEnvioCRC = envCRC;
     if (envUSD > sale.costoEnvioUSD) sale.costoEnvioUSD = envUSD;
+    const descPts = Math.max(0, parseNum(v.descuentoPuntos, 0));
+    if (descPts > sale.descuentoPuntos) sale.descuentoPuntos = descPts;
 
     if (v.items && Array.isArray(v.items)) {
       sale.totalCRC = parseNum(v.totalCRC !== undefined ? v.totalCRC : v.totalFinalCRC, 0);
+      sale.totalBrutoUSD = parseNum(v.totalBrutoUSD !== undefined ? v.totalBrutoUSD : v.totalUSD, 0);
       sale.totalUSD = parseNum(v.totalUSD, 0);
       sale.itemsSummary = v.items.map(i => `${i.cantidad}x ${i.nombre || i.codigo}`);
     } else {
@@ -5858,12 +6157,26 @@ function obtenerListaVentasConsolidadas() {
       const totCRC = parseNum(v.totalCRC, 0) || (cant * parseNum(v.precioCRC, 0));
       const totUSD = parseNum(v.totalUSD, 0) || (cant * parseNum(v.precioUSD, 0));
       sale.totalCRC += totCRC;
+      sale.totalBrutoUSD += totUSD;
       sale.totalUSD += totUSD;
       sale.itemsSummary.push(`${cant}x ${v.nombre || v.codigo}`);
     }
   });
 
-  return Array.from(map.values());
+  return Array.from(map.values()).map(s => {
+    const brutoCRC = Math.max(0, parseNum(s.totalCRC, 0));
+    const desc = Math.min(brutoCRC, Math.max(0, parseNum(s.descuentoPuntos, 0)));
+    const finalCRC = Math.max(0, brutoCRC - desc);
+    const brutoUSD = Math.max(0, parseNum(s.totalBrutoUSD, s.totalUSD));
+    const factor = brutoCRC > 0 ? (finalCRC / brutoCRC) : 1;
+    return {
+      ...s,
+      totalBrutoCRC: brutoCRC,
+      totalCRC: finalCRC,
+      totalFinalCRC: finalCRC,
+      totalUSD: desc > 0 ? Math.round((brutoUSD * factor) * 100) / 100 : brutoUSD
+    };
+  });
 }
 
 function renderizarHistorialFinanzas() {
@@ -6690,18 +7003,18 @@ async function procesarColaSincronizacion(mostrarFeedback = false) {
         guardarColaLocal();
         actualizarIndicadorOffline();
       } catch (err) {
-        const esErrorNegocio = err.message && err.message.startsWith("GAS Error:");
-        if (esErrorNegocio) {
-          // Error de lógica de negocio (ej: producto no existe): sacar de cola para no bloquear
-          console.error("[SYNC] Error de negocio, descartando ítem de cola:", item, err.message);
-          state.colaSincronizacion.shift();
-          guardarColaLocal();
-          actualizarIndicadorOffline();
-        } else {
-          // Error de red real: mantener en cola y detener
-          console.warn("Fallo temporal de red al procesar item de sincronización:", item, err);
-          break; // Detener bucle y mantener los ítems restantes en cola
+        // Nunca descartar una escritura fallida: hacerlo puede perder una factura local
+        // y dejar el inventario de Sheets sin rebajar.
+        item.ultimoError = String(err && err.message ? err.message : err || "Error desconocido");
+        item.ultimoIntento = new Date().toISOString();
+        item.intentos = Number(item.intentos || 0) + 1;
+        guardarColaLocal();
+        actualizarIndicadorOffline();
+        console.error("[SYNC] Acción pendiente por error; se conserva para reintentar:", item, err);
+        if (mostrarFeedback) {
+          mostrarToast(`No se pudo sincronizar ${descripcion.replace(/\.\.\.$/, "")}. Sigue pendiente; revisa la conexión o el error de Apps Script.`, "error");
         }
+        break; // Mantener el orden: acciones posteriores pueden depender de esta venta.
       }
     }
 
@@ -6940,10 +7253,10 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
         guardarComprasLocal();
       }
 
-      // 3. Ventas: Reflejar fielmente la hoja Ventas de Sheets
+      // 3. Ventas: Reflejar fielmente la hoja Ventas de Sheets preservando ventas pendientes en cola
       if (json.data.ultimasVentas !== undefined || json.data.ventas !== undefined) {
         const rawVents = json.data.ultimasVentas || json.data.ventas || [];
-        state.ventas = Array.isArray(rawVents) ? rawVents.map(v => {
+        const ventasServidor = Array.isArray(rawVents) ? rawVents.map(v => {
           if (!v) return v;
           const pUSD = parseNum(v.precioUSD !== undefined ? v.precioUSD : v.precioVentaUSD, 0);
           const pCRC = parseNum(v.precioCRC !== undefined ? v.precioCRC : v.precioVentaCRC, 0);
@@ -6965,6 +7278,14 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
             pedidoOrigenVendedor: String(v.pedidoOrigenVendedor || "").trim()
           };
         }) : [];
+
+        const idsVentasSheets = new Set(ventasServidor.map(v => String(v?.id || "").trim()).filter(Boolean));
+        const ventasPendientesCola = (state.colaSincronizacion || [])
+          .filter(it => it.accion === "registrarVenta" && it.datos && it.datos.venta)
+          .map(it => it.datos.venta)
+          .filter(v => v && v.id && !idsVentasSheets.has(String(v.id).trim()));
+
+        state.ventas = [...ventasPendientesCola, ...ventasServidor];
         guardarVentasLocal();
       }
 
@@ -6985,12 +7306,27 @@ async function _descargarDatosSheets(mostrarMensaje = false) {
       // 5. Clientes: Reflejar fielmente la hoja Clientes de Sheets
       if (json.data.clientes !== undefined) {
         const mapaCli = {};
+        const normalizarCli = (c) => {
+          const acum = clienteAcumulaPuntos(c);
+          return {
+            ...c,
+            acumulaPuntos: acum,
+            puntos: acum ? parseNum(c.puntos, 0) : 0
+          };
+        };
         if (Array.isArray(json.data.clientes)) {
-          json.data.clientes.forEach(c => { if (c && c.id) mapaCli[c.id] = c; });
+          json.data.clientes.forEach(c => { if (c && c.id) mapaCli[c.id] = normalizarCli(c); });
         } else if (typeof json.data.clientes === "object" && json.data.clientes !== null) {
-          Object.assign(mapaCli, json.data.clientes);
+          Object.keys(json.data.clientes).forEach(k => {
+            const c = json.data.clientes[k];
+            if (c) mapaCli[k] = normalizarCli(c);
+          });
         }
         state.clientes = mapaCli;
+        if (state.clienteSeleccionado && state.clienteSeleccionado.id && state.clientes[state.clienteSeleccionado.id]) {
+          state.clienteSeleccionado = state.clientes[state.clienteSeleccionado.id];
+          if (!clienteAcumulaPuntos(state.clienteSeleccionado)) state.descuentoPuntosAplicado = 0;
+        }
         guardarClientesLocal();
       }
 
@@ -8098,6 +8434,7 @@ function obtenerListaVentasAgrupadas() {
         costoEnvioUSD: parseNum(v.costoEnvioUSD, 0),
         totalCRC: subCRC,
         totalUSD: subUSD,
+        totalBrutoUSD: parseNum(v.totalBrutoUSD !== undefined ? v.totalBrutoUSD : subUSD, subUSD),
         totalFinalCRC: parseNum(v.totalFinalCRC !== undefined ? v.totalFinalCRC : subCRC, subCRC),
         items: items
       });
@@ -8114,6 +8451,7 @@ function obtenerListaVentasAgrupadas() {
 
       ventaPadre.totalCRC += subCRC;
       ventaPadre.totalUSD += subUSD;
+      ventaPadre.totalBrutoUSD = (ventaPadre.totalBrutoUSD || 0) + subUSD;
       if (ventaPadre.totalFinalCRC !== undefined) {
         ventaPadre.totalFinalCRC += subCRC;
       }
@@ -8121,7 +8459,8 @@ function obtenerListaVentasAgrupadas() {
       if (!ventaPadre.pedidoOrigenId && v.pedidoOrigenId) ventaPadre.pedidoOrigenId = v.pedidoOrigenId;
       if (!ventaPadre.pedidoOrigenVendedor && v.pedidoOrigenVendedor) ventaPadre.pedidoOrigenVendedor = v.pedidoOrigenVendedor;
       if (!ventaPadre.clienteTelefono && v.clienteTelefono) ventaPadre.clienteTelefono = v.clienteTelefono;
-      if (v.descuentoPuntos) ventaPadre.descuentoPuntos = parseNum(v.descuentoPuntos, 0);
+      const descFila = Math.max(0, parseNum(v.descuentoPuntos, 0));
+      if (descFila > (ventaPadre.descuentoPuntos || 0)) ventaPadre.descuentoPuntos = descFila;
 
       ventaPadre.items.push({
         codigo: v.codigo,
@@ -8138,7 +8477,20 @@ function obtenerListaVentasAgrupadas() {
     }
   });
 
-  return Array.from(agrupadas.values()).sort((a, b) => {
+  return Array.from(agrupadas.values()).map(v => {
+    const brutoCRC = parseNum(v.totalCRC, 0);
+    const descPts = Math.min(brutoCRC, Math.max(0, parseNum(v.descuentoPuntos, 0)));
+    const finalCRC = Math.max(0, brutoCRC - descPts);
+    const brutoUSD = parseNum(v.totalBrutoUSD !== undefined ? v.totalBrutoUSD : v.totalUSD, 0);
+    const factor = brutoCRC > 0 ? (finalCRC / brutoCRC) : 1;
+    return {
+      ...v,
+      descuentoPuntos: descPts,
+      totalFinalCRC: finalCRC,
+      totalBrutoUSD: brutoUSD,
+      totalUSD: descPts > 0 ? Math.round((brutoUSD * factor) * 100) / 100 : brutoUSD
+    };
+  }).sort((a, b) => {
     const fA = a.fecha ? new Date(a.fecha).getTime() : 0;
     const fB = b.fecha ? new Date(b.fecha).getTime() : 0;
     return fB - fA;
@@ -9009,17 +9361,22 @@ function eliminarLiquidacionComision(idLiq) {
 
 let filtroBusquedaAjustes = "";
 
-function renderizarModuloAjustes() {
-  const vendedor = state.vendedorActual || "Carlos";
-
-  // Auto-seleccionar inventario y responsable según el vendedor activo.
-  // Solo se cambia si el usuario no lo ha modificado manualmente
-  // (detectado cuando aún tiene el valor por defecto "Consolidado").
+function obtenerVendedorAjusteActivo_() {
   const selectInv = document.getElementById("ajusteFiltroInventario");
-  if (selectInv && selectInv.value === "Consolidado" && vendedor !== "Consolidado") {
-    selectInv.value = vendedor; // "Carlos" o "Daniel"
+  if (selectInv && (selectInv.value === "Carlos" || selectInv.value === "Daniel")) {
+    return selectInv.value;
   }
-  const vistaStock = selectInv ? selectInv.value : vendedor;
+  return state.vendedorActual === "Daniel" ? "Daniel" : "Carlos";
+}
+
+function renderizarModuloAjustes() {
+  const vendedor = state.vendedorActual === "Daniel" ? "Daniel" : "Carlos";
+
+  const selectInv = document.getElementById("ajusteFiltroInventario");
+  if (selectInv && selectInv.value !== "Carlos" && selectInv.value !== "Daniel") {
+    selectInv.value = vendedor;
+  }
+  const vistaStock = obtenerVendedorAjusteActivo_();
   const stockMap = calcularStockPorCodigo(vistaStock);
 
   // Asegurar que el responsable inicial coincida con el usuario activo
@@ -9044,8 +9401,7 @@ function renderizarModuloAjustes() {
 function filtrarProductosAjuste() {
   const input = document.getElementById("ajusteBusquedaInput");
   filtroBusquedaAjustes = input ? input.value.trim().toLowerCase() : "";
-  const selectInv = document.getElementById("ajusteFiltroInventario");
-  const vistaStock = selectInv ? selectInv.value : "Consolidado";
+  const vistaStock = obtenerVendedorAjusteActivo_();
   const stockMap = calcularStockPorCodigo(vistaStock);
   renderizarListaProductosAjuste(stockMap);
 }
@@ -9180,8 +9536,7 @@ function toggleAjusteProducto(codigo) {
     state.productoSeleccionadoAjuste = codigo;
   }
 
-  const selectInv = document.getElementById("ajusteFiltroInventario");
-  const vistaStock = selectInv ? selectInv.value : "Consolidado";
+  const vistaStock = obtenerVendedorAjusteActivo_();
   const stockMap = calcularStockPorCodigo(vistaStock);
   renderizarListaProductosAjuste(stockMap);
 }
@@ -9242,8 +9597,7 @@ function guardarAjusteItemDirecto(cod) {
   const prod = state.productos[cod];
   if (!prod) return;
 
-  const selectInv = document.getElementById("ajusteFiltroInventario");
-  const inventarioDe = selectInv ? selectInv.value : "Consolidado";
+  const inventarioDe = obtenerVendedorAjusteActivo_();
   const stockMap = calcularStockPorCodigo(inventarioDe);
   const stockSistema = stockMap[cod] !== undefined ? stockMap[cod] : 0;
 
@@ -9286,10 +9640,18 @@ function guardarAjusteItemDirecto(cod) {
     motivo: motivo
   };
 
-  // 1. Guardar en estado local y persistencia
+  // 1. Guardar en estado local y actualizar stock Carlos/Daniel/Total en Productos al instante
   if (!state.ajustes) state.ajustes = [];
   state.ajustes.unshift(ajusteObj);
   guardarAjustesLocal();
+
+  const detActualizado = calcularStockDetalladoPorCodigo()[cod];
+  if (detActualizado && state.productos[cod]) {
+    state.productos[cod].stockCarlos = detActualizado.Carlos;
+    state.productos[cod].stockDaniel = detActualizado.Daniel;
+    state.productos[cod].stockInicial = detActualizado.total;
+    guardarProductosLocal();
+  }
 
   // 2. Encolar sincronización con Google Sheets
   encolarAccionSincronizacion("registrarAjuste", { ajuste: ajusteObj });
@@ -9773,7 +10135,10 @@ function renderizarModuloFacturas() {
         <div class="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
           <div>
             <span class="text-[10px] text-slate-400 block font-sans">Total (${totalBotellas} unids):</span>
-            <div class="flex items-baseline gap-1.5">
+            <div class="flex items-baseline gap-1.5 flex-wrap">
+              ${f.descuentoPuntos > 0 && parseNum(f.totalCRC, 0) > parseNum(f.totalFinalCRC, 0) ? `
+                <span class="text-[11px] text-slate-500 line-through font-mono">${fmtCRC(f.totalCRC)}</span>
+              ` : ''}
               <span class="text-sm font-black text-emerald-400 font-mono">${fmtCRC(f.totalFinalCRC !== undefined ? f.totalFinalCRC : f.totalCRC)}</span>
               <span class="text-[10px] text-slate-400 font-mono">(${fmtUSD(f.totalUSD)})</span>
             </div>
@@ -9858,12 +10223,17 @@ function compartirFacturaGeneradaWhatsApp(idFactura) {
     texto += `🎁 *Descuento Puntos:* -${fmtCRC(v.descuentoPuntos)}\n`;
   }
 
-  // Trazabilidad de puntos si el cliente está registrado
+  // Trazabilidad de puntos si el cliente está registrado y tiene acumulación activa
   const cliEncontrado = (v.clienteId && state.clientes && state.clientes[v.clienteId]) 
     ? state.clientes[v.clienteId] 
     : Object.values(state.clientes || {}).find(c => String(c.nombre || "").trim().toLowerCase() === String(v.cliente || "").trim().toLowerCase());
 
-  if (cliEncontrado && String(v.cliente || "").toLowerCase() !== "cliente general") {
+  if (
+    cliEncontrado &&
+    String(v.cliente || "").toLowerCase() !== "cliente general" &&
+    clienteAcumulaPuntos(cliEncontrado) &&
+    !v.sinPuntos
+  ) {
     const gan = Number(v.puntosGanados) || 0;
     const canj = Number(v.puntosCanjados) || 0;
     const saldo = Number(cliEncontrado.puntos) || 0;
