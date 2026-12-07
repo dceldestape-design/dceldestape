@@ -818,6 +818,10 @@ function aplicarConfiguracionUI() {
   const inputPhone = document.getElementById("businessPhoneInput");
   if (inputPhone) inputPhone.value = state.config.telefonoNegocio || "";
 
+  if (typeof renderizarEstadoRebajaCatalogoUI === "function") {
+    renderizarEstadoRebajaCatalogoUI();
+  }
+
   const inputCompraTC = document.getElementById("compraTipoCambio");
   if (inputCompraTC) inputCompraTC.value = state.config.tipoCambio || 500;
 
@@ -3696,9 +3700,24 @@ async function guardarProductoForm(e) {
     stockMinimo
   };
 
-  const esEdicion = !!state.productos[codigo];
+  const prodPrevio = state.productos[codigo] || null;
+  const esEdicion = !!prodPrevio;
+  const prevCRC = prodPrevio ? (Number(prodPrevio.precioVentaCRC) || 0) : 0;
+  const prevUSD = prodPrevio ? (Number(prodPrevio.precioVentaUSD) || 0) : 0;
+  let huboNuevaRebaja = false;
+  let limpiarRebajaEnCatalogo = false;
+
   if (!esEdicion) {
     try { localStorage.setItem("inv_ultimo_producto_creado", codigo); } catch (e) {}
+  } else if (prevCRC > 0 && precioVentaCRC > 0 && precioVentaCRC < prevCRC) {
+    guardarRebajaCatalogoActiva(prodObj, prevCRC, prevUSD);
+    huboNuevaRebaja = true;
+  } else {
+    const rebajaActual = obtenerRebajaCatalogoActiva();
+    if (rebajaActual && rebajaActual.codigo === codigo && precioVentaCRC >= rebajaActual.precioAnteriorCRC) {
+      limpiarRebajaCatalogoActiva(false);
+      limpiarRebajaEnCatalogo = true;
+    }
   }
   state.productos[codigo] = prodObj;
   guardarProductosLocal();
@@ -3714,7 +3733,14 @@ async function guardarProductoForm(e) {
 
   renderizarTodo();
   cerrarModalProducto();
-  mostrarToast(esEdicion ? "Producto actualizado correctamente." : "Producto agregado correctamente.", "success");
+  if (huboNuevaRebaja) {
+    const msgRebaja = state.config.catalogoSheetsUrl && navigator.onLine
+      ? `🏷️ Rebaja activada para el catálogo: ${prodObj.nombre} (${fmtCRC(prevCRC)} → ${fmtCRC(precioVentaCRC)})`
+      : `🏷️ Rebaja guardada para ${prodObj.nombre}. Sube el catálogo al conectarte.`;
+    mostrarToast(msgRebaja, "success");
+  } else {
+    mostrarToast(esEdicion ? "Producto actualizado correctamente." : "Producto agregado correctamente.", "success");
+  }
 
   // Encolar y sincronizar
   encolarAccionSincronizacion(esEdicion ? "actualizarProducto" : "crearProducto", { producto: prodObj });
@@ -3722,9 +3748,11 @@ async function guardarProductoForm(e) {
   // Replicar automáticamente solo datos públicos al Sheets independiente del catálogo
   if (state.config.catalogoSheetsUrl && navigator.onLine) {
     const stockMapCat = calcularStockPorCodigo("Consolidado");
+    const cfgCat = obtenerConfigCatalogoPublico();
+    if (limpiarRebajaEnCatalogo) cfgCat.rebajaActiva = "";
     enviarPeticionCatalogoSheets("upsertProducto", {
       producto: construirItemCatalogoPublico(prodObj, stockMapCat),
-      config: obtenerConfigCatalogoPublico()
+      config: cfgCat
     }).catch((err) => console.warn("[CATALOGO SYNC] Error al guardar producto:", err));
   }
 }
@@ -7609,6 +7637,155 @@ async function diagnosticarPedidos() {
 // SINCRONIZACIÓN CON CATÁLOGO PÚBLICO (GOOGLE SHEETS APARTE)
 // ==========================================================================
 const DEFAULT_CATALOGO_SHEETS_URL = "https://script.google.com/macros/s/AKfycbwGW3hTeY0Sc7xo_lO99x6C3XJX_doOD7m1-n375kFS6WTqj2I_SG9J6i-_4v0r9eZu/exec";
+const STORAGE_KEY_REBAJA_CATALOGO = "inv_catalogo_rebaja_activa_v1";
+const REBAJA_CATALOGO_DIAS_DEFAULT = 4;
+
+function obtenerRebajaCatalogoActiva() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_REBAJA_CATALOGO);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== "object") return null;
+
+    const codigo = String(obj.codigo || "").trim().toUpperCase();
+    const precioAnteriorCRC = Number(obj.precioAnteriorCRC) || 0;
+    const precioNuevoCRC = Number(obj.precioNuevoCRC) || 0;
+    const diasDuracion = Math.max(1, Math.min(30, Number(obj.diasDuracion) || REBAJA_CATALOGO_DIAS_DEFAULT));
+    const fechaInicioMs = Number(obj.fechaInicioMs) || 0;
+
+    if (!codigo || precioAnteriorCRC <= 0 || precioNuevoCRC <= 0 || precioNuevoCRC >= precioAnteriorCRC) {
+      localStorage.removeItem(STORAGE_KEY_REBAJA_CATALOGO);
+      return null;
+    }
+    if (fechaInicioMs > 0 && (Date.now() - fechaInicioMs) >= diasDuracion * 86400000) {
+      localStorage.removeItem(STORAGE_KEY_REBAJA_CATALOGO);
+      return null;
+    }
+
+    const prodActual = state.productos && state.productos[codigo] ? state.productos[codigo] : null;
+    if (prodActual && Number(prodActual.precioVentaCRC) >= precioAnteriorCRC) {
+      localStorage.removeItem(STORAGE_KEY_REBAJA_CATALOGO);
+      return null;
+    }
+
+    return {
+      id: String(obj.id || `${codigo}_${fechaInicioMs || precioNuevoCRC}`).trim(),
+      codigo,
+      nombre: String((prodActual && prodActual.nombre) || obj.nombre || codigo).trim(),
+      imagenUrl: String((prodActual && (prodActual.imagenUrl || prodActual.imagen)) || obj.imagenUrl || "").trim(),
+      precioAnteriorCRC,
+      precioNuevoCRC: (prodActual && Number(prodActual.precioVentaCRC) > 0 && Number(prodActual.precioVentaCRC) < precioAnteriorCRC)
+        ? Number(prodActual.precioVentaCRC)
+        : precioNuevoCRC,
+      precioAnteriorUSD: Number(obj.precioAnteriorUSD) || 0,
+      precioNuevoUSD: (prodActual && Number(prodActual.precioVentaUSD) > 0)
+        ? Number(prodActual.precioVentaUSD)
+        : (Number(obj.precioNuevoUSD) || 0),
+      fechaInicioMs: fechaInicioMs || Date.now(),
+      diasDuracion
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function guardarRebajaCatalogoActiva(prodObj, precioAnteriorCRC, precioAnteriorUSD = 0) {
+  if (!prodObj || !prodObj.codigo) return null;
+  const codigo = String(prodObj.codigo || "").trim().toUpperCase();
+  const prevCRC = Number(precioAnteriorCRC) || 0;
+  const nuevoCRC = Number(prodObj.precioVentaCRC) || 0;
+  if (!codigo || prevCRC <= 0 || nuevoCRC <= 0 || nuevoCRC >= prevCRC) return null;
+
+  const rebaja = {
+    id: `${codigo}_${Date.now()}`,
+    codigo,
+    nombre: String(prodObj.nombre || codigo).trim(),
+    imagenUrl: String(prodObj.imagenUrl || prodObj.imagen || "").trim(),
+    precioAnteriorCRC: prevCRC,
+    precioNuevoCRC: nuevoCRC,
+    precioAnteriorUSD: Number(precioAnteriorUSD) || 0,
+    precioNuevoUSD: Number(prodObj.precioVentaUSD) || 0,
+    fechaInicioMs: Date.now(),
+    diasDuracion: REBAJA_CATALOGO_DIAS_DEFAULT
+  };
+
+  try {
+    localStorage.setItem(STORAGE_KEY_REBAJA_CATALOGO, JSON.stringify(rebaja));
+  } catch (e) {}
+  renderizarEstadoRebajaCatalogoUI();
+  return rebaja;
+}
+
+async function limpiarRebajaCatalogoActiva(sincronizarConCatalogo = true) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_REBAJA_CATALOGO);
+  } catch (e) {}
+  renderizarEstadoRebajaCatalogoUI();
+
+  if (sincronizarConCatalogo) {
+    if (state.config && state.config.catalogoSheetsUrl && navigator.onLine) {
+      try {
+        await enviarPeticionCatalogoSheets("syncConfig", {
+          config: { ...obtenerConfigCatalogoPublico(), rebajaActiva: "" }
+        });
+        mostrarToast("Alerta de rebaja desactivada en el catálogo público.", "info");
+      } catch (err) {
+        mostrarToast("Se quitó localmente; intenta Subir Catálogo para reflejarlo en línea.", "info");
+      }
+    } else {
+      mostrarToast("Alerta de rebaja quitada.", "info");
+    }
+  }
+}
+
+async function republicarRebajaCatalogoActiva() {
+  const rebaja = obtenerRebajaCatalogoActiva();
+  if (!rebaja) {
+    mostrarToast("No hay rebaja activa guardada para publicar.", "info");
+    return;
+  }
+  if (!state.config || !state.config.catalogoSheetsUrl) {
+    mostrarToast("Configura primero la URL del Script del Catálogo en Ajustes.", "error");
+    return;
+  }
+  if (!navigator.onLine) {
+    mostrarToast("Sin conexión a internet para publicar la oferta.", "info");
+    return;
+  }
+  try {
+    mostrarToast("Publicando alerta de rebaja en el catálogo...", "info");
+    await enviarPeticionCatalogoSheets("syncConfig", {
+      config: obtenerConfigCatalogoPublico()
+    });
+    mostrarToast(`🏷️ Oferta publicada en vivo: ${rebaja.nombre}`, "success");
+  } catch (err) {
+    mostrarToast("Error al publicar oferta: " + err.message, "error");
+  }
+}
+
+function renderizarEstadoRebajaCatalogoUI() {
+  const box = document.getElementById("rebajaCatalogoStatusBox");
+  const textEl = document.getElementById("rebajaCatalogoStatusText");
+  const btnPub = document.getElementById("btnReenviarRebajaCatalogo");
+  const btnClear = document.getElementById("btnQuitarRebajaCatalogo");
+  if (!box || !textEl || !btnClear) return;
+
+  const rebaja = obtenerRebajaCatalogoActiva();
+  if (!rebaja) {
+    box.className = "mt-2 p-2.5 rounded-xl bg-slate-900/70 border border-slate-700/80 flex items-center justify-between gap-2";
+    textEl.innerHTML = `<span class="text-slate-400">Sin rebaja emergente activa. Se activa sola al bajar el precio de un producto.</span>`;
+    if (btnPub) btnPub.classList.add("hidden");
+    btnClear.classList.add("hidden");
+    return;
+  }
+
+  const msRestantes = Math.max(0, (rebaja.fechaInicioMs + rebaja.diasDuracion * 86400000) - Date.now());
+  const diasRestantes = Math.max(1, Math.ceil(msRestantes / 86400000));
+  box.className = "mt-2 p-2.5 rounded-xl bg-rose-950/35 border border-rose-500/40 flex items-center justify-between gap-2";
+  textEl.innerHTML = `<span class="text-rose-200"><b>REBAJA activa:</b> ${escHtmlVisitas_(rebaja.nombre)} (<span class="line-through text-slate-400">${fmtCRC(rebaja.precioAnteriorCRC)}</span> → <b class="text-emerald-300">${fmtCRC(rebaja.precioNuevoCRC)}</b>) · ${diasRestantes}d restantes</span>`;
+  if (btnPub) btnPub.classList.remove("hidden");
+  btnClear.classList.remove("hidden");
+}
 
 function construirItemCatalogoPublico(prod, stockMap = null) {
   const cod = String(prod.codigo || "").trim().toUpperCase();
@@ -7713,13 +7890,18 @@ function obtenerConfigCatalogoPublico(stockMap = null) {
   });
   if (!codigoMasVendido) codigoMasVendido = codigoMasVendidoAny;
 
-  return {
+  const rebajaActiva = obtenerRebajaCatalogoActiva();
+  const cfg = {
     nombreNegocio: (state.config && state.config.nombreNegocio) || "DC El Destape",
     whatsappNegocio: (state.config && state.config.telefonoNegocio) || "+506 8992-7936",
     codigoReciente,
     codigoMasVendido,
     codigoMayorStock
   };
+  if (rebajaActiva) {
+    cfg.rebajaActiva = JSON.stringify(rebajaActiva);
+  }
+  return cfg;
 }
 
 async function enviarPeticionCatalogoSheets(accion, datos = {}) {
@@ -7773,7 +7955,7 @@ async function sincronizarCatalogoPublico(mostrarFeedback = true) {
   const firmaPayload = JSON.stringify({ p: productosPublicos, c: configCatalogo });
   if (!mostrarFeedback) {
     try {
-      const firmaPrev = localStorage.getItem("inv_catalogo_sync_hash_v1") || "";
+      const firmaPrev = localStorage.getItem("inv_catalogo_sync_hash_v2") || "";
       const ultFecha = localStorage.getItem("inv_ultima_sync_cat_7am") || "";
       if (firmaPrev === firmaPayload && ultFecha === todayStr()) {
         return true;
@@ -7789,7 +7971,7 @@ async function sincronizarCatalogoPublico(mostrarFeedback = true) {
     });
     try {
       localStorage.setItem("inv_ultima_sync_cat_7am", todayStr());
-      localStorage.setItem("inv_catalogo_sync_hash_v1", firmaPayload);
+      localStorage.setItem("inv_catalogo_sync_hash_v2", firmaPayload);
     } catch (e) {}
     if (mostrarFeedback) {
       mostrarToast(`📖 Catálogo sincronizado (${productosPublicos.length} productos) con WhatsApp ${configCatalogo.whatsappNegocio}.`, "success");

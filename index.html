@@ -1274,6 +1274,20 @@
         <p id="catalogoTrigger7AMStatus" class="text-[10px] text-slate-400 text-center font-mono">
           Programa actualización automática diaria a las 7:00 AM en Google Cloud.
         </p>
+
+        <div id="rebajaCatalogoStatusBox" class="mt-2 p-2.5 rounded-xl bg-slate-900/70 border border-slate-700/80 flex items-center justify-between gap-2">
+          <div id="rebajaCatalogoStatusText" class="text-[11px] leading-snug text-slate-400">
+            Sin rebaja emergente activa. Se activa sola al bajar el precio de un producto.
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button id="btnReenviarRebajaCatalogo" type="button" onclick="republicarRebajaCatalogoActiva()" class="hidden px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-200 text-[10px] font-bold active:scale-95 transition-all">
+              Publicar
+            </button>
+            <button id="btnQuitarRebajaCatalogo" type="button" onclick="limpiarRebajaCatalogoActiva(true)" class="hidden px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 text-rose-200 text-[10px] font-bold active:scale-95 transition-all">
+              Quitar
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- Preferences & Exchange Rate -->
